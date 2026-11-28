@@ -1445,20 +1445,52 @@ describe("a merge with nothing in it is not an action (D92)", () => {
 })
 
 describe("review of D88–D92: a failed diff is not an empty one; a check does not outlive stop()", () => {
-  test("`unchanged` is true only when git says so: a change, a missing ref and a missing repository are all not \"nothing to merge\"", async () => {
-    const { unchanged, changedPaths } = await import("../src/supervisor/worktrees.ts")
-    const repo = NodePath.join(base, "unchanged-repo")
+  test("`changedPaths` answers [] only for a diff that ran and found nothing; a diff that could not run throws (D93)", async () => {
+    const { changedPaths, WorktreeError } = await import("../src/supervisor/worktrees.ts")
+    const repo = NodePath.join(base, "changed-paths-repo")
     mkdirSync(repo)
     git(repo, "init", "-q", "-b", "main"); git(repo, "config", "user.email", "t@t"); git(repo, "config", "user.name", "t")
     writeFileSync(NodePath.join(repo, "a.md"), "a\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "init")
     git(repo, "branch", "same")
     git(repo, "checkout", "-q", "-b", "changed"); writeFileSync(NodePath.join(repo, "b.md"), "b\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "b"); git(repo, "checkout", "-q", "main")
-    expect(unchanged(repo, "main", "same")).toBe(true)
-    expect(unchanged(repo, "main", "changed")).toBe(false)
-    // the case the review named: the diff fails, changedPaths answers [] as it does for no change, and the two must not look alike
-    expect(changedPaths(repo, "main", "no-such-branch")).toEqual([])
-    expect(unchanged(repo, "main", "no-such-branch")).toBe(false)
-    expect(unchanged(NodePath.join(base, "not-a-repo"), "main", "same")).toBe(false)
+    expect(changedPaths(repo, "main", "same")).toEqual([])
+    expect(changedPaths(repo, "main", "changed")).toEqual(["b.md"])
+    expect(() => changedPaths(repo, "main", "no-such-branch")).toThrow(WorktreeError)
+    expect(() => changedPaths(repo, "main", "no-such-branch")).toThrow(/git diff main\.\.\.no-such-branch/)
+    expect(() => changedPaths(NodePath.join(base, "not-a-repo"), "main", "same")).toThrow(WorktreeError)
+  })
+
+  test("a verified ticket whose diff cannot be read is blocked with the reason; it is not closed as \"nothing to merge\" and nothing executes (D93)", async () => {
+    const c = company("diff-fails")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({
+      ceo: async () => ({}),
+      senior: async ({ spec, call, git: g }) => {
+        writeFileSync(NodePath.join(spec.cwd, "f.md"), "x\n")
+        g("add", "-A"); g("commit", "-qm", "work")
+        const t = (await call("ticket_get", { id: spec.ticketId })) as { branch: string }
+        await call("ticket_update", { state: "ready_for_verification", note: "done", branch: t.branch, action: "code.merge.app" })
+        return { report: { ticket: spec.ticketId, status: "ready", summary: "ok", branch: t.branch, action: "code.merge.app", changed_paths: ["f.md"], assumptions: [], opened_tickets: [] } }
+      },
+      verification: async (ctx) => {
+        const out = await DEFAULT_SCRIPTS["verification"]!(ctx)
+        // after the verdict and before the kernel reads the diff, the branch ref is gone: git cannot answer
+        git(c.app, "update-ref", "-d", `refs/heads/t/${ctx.spec.ticketId}`)
+        return out
+      },
+    })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = store.createTicket({ department: "engineering", title: "x", goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now: clock.now }).id
+    await cycle(sup, clock, 6)
+    const t = store.ticket(id)!
+    expect(t.state).toBe("blocked")
+    expect(t.note).toContain("kernel step failed")
+    expect(t.note).toContain(`git diff main...t/${id}`)
+    expect(store.events(id).map((e) => e.to_state)).not.toContain("done")
+    expect(store.events(id).map((e) => e.to_state)).not.toContain("awaiting_approval")
+    expect(store.actionsSince(0)).toEqual([])
+    await sup.stop()
   })
 
   test("stop() kills a kernel check that is still running; the interrupted check is not a failed one", async () => {
@@ -1496,6 +1528,68 @@ describe("review of D88–D92: a failed diff is not an empty one; a check does n
     expect(store.checkRuns(id)).toEqual([])
     expect(store.events(id).some((e) => e.to_state === "rejected" || e.to_state === "blocked")).toBe(false)
     expect(engine.runs.some((r) => r.role.kind === "verification")).toBe(false)
+  })
+})
+
+describe("a session does not finish past an unread note (D93)", () => {
+  test("ticket_update and verdict_submit are refused once with the note, nothing moves, and the same call then goes through", async () => {
+    const c = company("unread-note")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const seen: Record<string, unknown> = {}
+    let note: (body: string) => Promise<unknown> = async () => undefined
+    let store: Store
+    const engine = new FakeEngine({
+      ceo: async () => ({}),
+      senior: async ({ spec, call, callRaw, git: g }) => {
+        writeFileSync(NodePath.join(spec.cwd, "f.md"), "x\n")
+        g("add", "-A"); g("commit", "-qm", "work")
+        const t = (await call("ticket_get", { id: spec.ticketId })) as { branch: string }
+        const update = { state: "ready_for_verification", note: "done", branch: t.branch, action: "code.merge.app" }
+        await note("do not ship without the migration") // written just as the session is about to finish
+        seen["refused"] = await callRaw("ticket_update", update)
+        seen["stateAfterRefusal"] = store.ticket(spec.ticketId)?.state
+        seen["leaseAfterRefusal"] = store.ticket(spec.ticketId)?.lease_holder !== null
+        seen["second"] = await callRaw("ticket_update", update)
+        return { report: { ticket: spec.ticketId, status: "ready", summary: "ok", branch: t.branch, action: "code.merge.app", changed_paths: ["f.md"], assumptions: [], opened_tickets: [] } }
+      },
+      verification: async ({ spec, callRaw }) => {
+        const verdict = { ticket: spec.ticketId, rubric: "engineering.md#app", verdict: "approve", scores: { correctness: 4 }, overall: 4, confidence: "high", failures: [], gates: [{ gate: "ci-green", passed: true, evidence: "ok" }], summary: "fine" }
+        await note("the judge should also check the rollback note")
+        seen["judgeRefused"] = await callRaw("verdict_submit", { verdict })
+        seen["verdictsAfterRefusal"] = store.verdictFor(spec.ticketId) === undefined
+        seen["judgeStateAfterRefusal"] = store.ticket(spec.ticketId)?.state
+        seen["judgeSecond"] = await callRaw("verdict_submit", { verdict })
+        return { report: verdict }
+      },
+    })
+    const made = makeSupervisor(c, engine, clock)
+    store = made.store
+    await made.sup.boot()
+    const id = store.createTicket({ department: "engineering", title: "x", goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now: clock.now }).id
+    const { act } = await import("../src/dashboard/api.ts")
+    const ctx = { root: c.dir, config: () => c.config, store, now: () => clock.now, supervisor: made.sup, saveConfig: () => {} }
+    note = (body) => act(ctx, { kind: "comment", id, body })
+    await cycle(made.sup, clock, 4)
+    // the senior: refused with the note while the ticket was still its own
+    const refused = seen["refused"] as Array<string>
+    expect(refused.length).toBe(2)
+    expect(refused[0]).toContain("ticket_update was not carried out: the Operator wrote to you and you have not read it yet. Nothing has changed on the ticket.")
+    expect(refused[1]).toContain("## The Operator wrote to you while you were working")
+    expect(refused[1]).toContain("do not ship without the migration")
+    expect(seen["stateAfterRefusal"]).toBe("in_progress")
+    expect(seen["leaseAfterRefusal"]).toBe(true)
+    expect(JSON.parse((seen["second"] as Array<string>)[0]!)).toMatchObject({ id, state: "ready_for_verification" })
+    expect((seen["second"] as Array<string>).length).toBe(1)
+    // the judge: the same for its verdict
+    const judgeRefused = seen["judgeRefused"] as Array<string>
+    expect(judgeRefused[0]).toContain("verdict_submit was not carried out")
+    expect(judgeRefused[1]).toContain("the judge should also check the rollback note")
+    expect(seen["verdictsAfterRefusal"]).toBe(true)
+    expect(seen["judgeStateAfterRefusal"]).toBe("ready_for_verification")
+    expect((seen["judgeSecond"] as Array<string>).length).toBe(1)
+    expect(store.verdictFor(id)?.verdict).toBe("approve")
+    expect(store.comments(id).map((n) => n.seen_via)).toEqual(["tool", "tool"])
+    await made.sup.stop()
   })
 })
 

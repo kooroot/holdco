@@ -40,7 +40,7 @@ export const compensations = (caps: EngineCapabilities): Array<Compensation> => 
   if (!caps.midSessionInput) {
     out.push({
       gap: "no input between tool calls",
-      kernelDoes: "an Operator note for a running session rides on its next company tool result (ticket_get, delegate_wait, ticket_update …); one that finds no such call opens the next session's prompt, and the Operator is told which of the two it will be",
+      kernelDoes: "an Operator note for a running session rides on its next company tool result (ticket_get, delegate_wait, ticket_update …); the calls that finish a ticket are refused once past an unread note (D93), so none is missed at the end; one that arrives after the session is over opens the next session's prompt, and the Operator is told which it will be",
       strength: "detect",
     })
   }

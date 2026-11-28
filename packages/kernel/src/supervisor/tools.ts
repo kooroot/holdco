@@ -65,6 +65,8 @@ const decode = <S extends Schema.Codec<any, any, never, never>>(schema: S, value
 }
 
 export class ToolError extends Error {}
+/** D93: the tool calls with which a session gives its ticket up; none of them runs past an unread Operator note. */
+const FINISHING: ReadonlySet<string> = new Set(["ticket_update", "ticket_split", "verdict_submit"])
 /** D89: how deep a ticket may be split (a root is depth 0); deeper work goes back to the CEO. */
 export const MAX_TREE_DEPTH = 3
 /** A roadmap is the few outcomes that matter, not a backlog. */
@@ -587,6 +589,12 @@ export class ToolServer {
     server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const tool = tools.find((t) => t.name === req.params.name)
       if (tool === undefined) return { isError: true, content: [{ type: "text", text: `unknown tool '${req.params.name}' for role ${binding.role}` }] }
+      // D93: a session does not finish past a note it has not been handed. The calls that end its hold on the ticket are
+      // refused once, with the note, while the ticket is still its own; the same call then goes through.
+      if (FINISHING.has(tool.name)) {
+        const unread = this.host.takeSteers?.(binding)
+        if (unread) return { isError: true, content: [{ type: "text", text: `${tool.name} was not carried out: the Operator wrote to you and you have not read it yet. Nothing has changed on the ticket. Act on the note below, then call ${tool.name} again.` }, { type: "text", text: unread }] }
+      }
       try {
         const result = await tool.run((req.params.arguments ?? {}) as Record<string, unknown>, binding, this.host)
         // D91: a note the Operator wrote while this session ran rides on the result, whatever the engine

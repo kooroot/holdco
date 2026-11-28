@@ -6,6 +6,7 @@
     "packages/*"
   ],
   "scripts": {
+    "check": "bun run typecheck && bun run typecheck:dashboard && bun test",
     "test": "bun test",
     "typecheck": "tsc --noEmit -p .",
     "schemas": "bun packages/kernel/src/cli.ts schemas emit",

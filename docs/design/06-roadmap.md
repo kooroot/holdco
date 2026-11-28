@@ -23,6 +23,8 @@ M5 needs a real project. The Operator's current main project is the natural cand
 
 ### Test strategy
 
+`bun run check` runs both typechecks (kernel and dashboard) and every test. There is no CI, so it is the gate before a push (D93).
+
 | Level | What | How |
 |---|---|---|
 | Pure policy | guard, interrupts, effective tier, composition rules | unit tests (exist) |
@@ -67,6 +69,8 @@ M5 needs a real project. The Operator's current main project is the natural cand
 M5에는 실제 프로젝트가 필요합니다. 지금의 주력 프로젝트가 자연스러운 후보입니다.
 
 ### 테스트 전략
+
+`bun run check`가 타입 검사 둘(커널, 대시보드)과 모든 테스트를 실행합니다. CI가 없으므로 푸시 전 관문은 이 명령입니다(D93).
 
 순수 정책(가드, 인터럽트, 실효 등급, 구성 규칙)은 단위 테스트, 계약(지시서, 반환서, 판정, 세션 보고서, 설정)은 문서화된 허용·반려 케이스 테스트, 상태 머신은 속성 기반 테스트, 슈퍼바이저는 `TestClock` + 메모리 SQLite + 가짜 `Sessions`로 일주일 시뮬레이션, 집행 장치는 바이너리 매트릭스와 M3의 실제 차단 확인, 종단 간은 환경 플래그 뒤에서 실제 API 키와 1달러 상한으로 돌립니다.
 

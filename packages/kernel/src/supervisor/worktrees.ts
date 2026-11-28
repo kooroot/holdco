@@ -238,21 +238,17 @@ export const listWorktrees = (repo: string): Array<string> => {
 }
 
 /**
- * True only when git itself says the branch holds no change against `base`. A diff that failed (a missing ref, a
- * broken repository) is not "no change": `changedPaths` answers both with an empty list, and D92 must not close a
- * ticket on the strength of a command that did not run.
- */
-export const unchanged = (repo: string, base: string, branch: string): boolean =>
-  spawnSync("git", ["diff", "--quiet", "--no-renames", `${base}...${branch}`], { cwd: repo }).status === 0
-
-/**
  * Every path a branch touches versus `base`. `--no-renames`: a moved file is reported as the path it left and the
  * path it arrived at. With rename detection git names only the new path, so a locked or checker file moved out of
- * its glob would not be seen as changed (D90: a change cannot loosen its own check by moving it).
+ * its glob would not be seen as changed (D90: a change cannot loosen its own check by moving it). Throws when git fails.
  */
 export const changedPaths = (repo: string, base: string, branch: string): Array<string> => {
   const r = spawnSync("git", ["diff", "--name-only", "--no-renames", `${base}...${branch}`], { cwd: repo, encoding: "utf8" })
-  return r.status === 0 ? r.stdout.split("\n").filter((s) => s.length > 0) : []
+  // D93: a diff that did not run is not an empty diff. Every caller decides something on this list — which paths force
+  // T3, which are checked from the default branch, whether a candidate changes the judge, whether there is anything to
+  // merge — and each of those would decide wrongly, and quietly, on [].
+  if (r.status !== 0) throw new WorktreeError(`git diff ${base}...${branch} in ${repo}: ${(r.stderr || r.error?.message || `exit ${r.status}`).trim()}`)
+  return r.stdout.split("\n").filter((s) => s.length > 0)
 }
 
 export const branchHead = (repo: string, branch: string): string | undefined => {

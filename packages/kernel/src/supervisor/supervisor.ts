@@ -43,7 +43,7 @@ import { consoleNotifier, type Notifier } from "./notify.ts"
 import { Org, projectInstructions } from "./org.ts"
 import { renderDigest } from "./digest.ts"
 import { type SessionBinding, ToolServer, type ToolHost } from "./tools.ts"
-import { changedPaths, createDetachedWorktree, createWorktree, defaultBranch, ensureFirstCommit, provisionDependencies, headOf, removeTicketWorktrees, removeWorktree, syncWithBase, takeFrom, unchanged, worktreeDir } from "./worktrees.ts"
+import { changedPaths, createDetachedWorktree, createWorktree, defaultBranch, ensureFirstCommit, provisionDependencies, headOf, removeTicketWorktrees, removeWorktree, syncWithBase, takeFrom, worktreeDir } from "./worktrees.ts"
 
 export interface SupervisorOptions {
   readonly companyRoot: string
@@ -458,7 +458,7 @@ export class Supervisor {
     }
     // D92: a merge with nothing in it is not an action. The branch holds no change of its own — its parts already
     // landed the work, or the session found nothing to do — so there is nothing to approve, execute or undo.
-    if (executorKind(t.action) === "merge" && t.branch !== null && paths.length === 0 && unchanged(repo, base, t.branch)) {
+    if (executorKind(t.action) === "merge" && t.branch !== null && paths.length === 0) { // an empty list is a diff that ran and found nothing: changedPaths throws otherwise (D93)
       const stale = this.staleVerdict(t, repo)
       if (stale) {
         this.store.transition(t.id, "ready_for_verification", "kernel", stale, now)
@@ -711,7 +711,9 @@ export class Supervisor {
       return
     }
     this.store.setMeta("release_pending", "0")
-    const changed = changedPaths(this.root, this.org.tag, tag)
+    // D93: if what the candidate changes cannot be read, it is treated as changing the judge: the replay gate runs
+    let changed: Array<string> | undefined
+    try { changed = changedPaths(this.root, this.org.tag, tag) } catch (e) { this.log(`candidate ${tag}: ${String(e)}; treating it as a change to the judge`) }
     this.store.addRelease(tag, now, now + durationMs(this.config.policy.release.watch), note, "candidate")
     try {
       this.candidate = new Org(this.root, tag)
@@ -721,7 +723,7 @@ export class Supervisor {
       this.withdrawCandidate(`broken organization: ${String(e)}`, now)
       return
     }
-    const judgeSide = changed.some((p) => p.startsWith("evals/rubrics/") || p === "org/departments/verification.md" || p === "org/roles/verification-senior.md")
+    const judgeSide = changed === undefined || changed.some((p) => p.startsWith("evals/rubrics/") || p === "org/departments/verification.md" || p === "org/roles/verification-senior.md")
     if (judgeSide) {
       this.store.setMeta(`replay:${tag}`, "pending")
       void this.notifier.send("info", this.say(`candidate ${tag} changes the judge; replay gate running before any canary traffic`, `후보 ${tag}가 심판을 바꿈; 카나리 전에 리플레이 게이트 실행 중`))
@@ -842,7 +844,19 @@ export class Supervisor {
   private withdrawCandidate(why: string, now: number) {
     const rc = this.store.candidate()
     if (rc === undefined) return
-    const paths = changedPaths(this.root, this.org.tag, "HEAD").filter((p) => /^(org|protocols|improvement|evals)\//.test(p))
+    // D93: a withdrawal that cannot tell what to revert does not pretend it reverted: the candidate stays, the Operator
+    // is told once, and the next tick that still wants it withdrawn tries again
+    let paths: Array<string>
+    try {
+      paths = changedPaths(this.root, this.org.tag, "HEAD").filter((p) => /^(org|protocols|improvement|evals)\//.test(p))
+    } catch (e) {
+      this.log(`withdraw ${rc.tag}: ${String(e)}`)
+      if (this.store.getMeta(`withdraw_failed:${rc.tag}`) !== "1") {
+        this.store.setMeta(`withdraw_failed:${rc.tag}`, "1")
+        void this.notifier.send("critical", this.say(`candidate ${rc.tag} should be withdrawn (${why}) but the kernel could not read what it changed: ${String(e)}`, `후보 ${rc.tag}를 철회해야 하는데(${why}) 변경 내용을 읽지 못함: ${String(e)}`))
+      }
+      return
+    }
     for (const p of paths) {
       const existed = spawnSync("git", ["cat-file", "-e", `${this.org.tag}:${p}`], { cwd: this.root }).status === 0
       spawnSync("git", existed ? ["checkout", this.org.tag, "--", p] : ["rm", "-q", "--", p], { cwd: this.root })
