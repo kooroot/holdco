@@ -27,7 +27,7 @@ Scripted: `bunx holdco init <dir> --github <you> --project ../your-repo [--prese
 | Codex prices, if Codex is in use | `company.yaml:engines.codex.prices` |
 | A provider-side spend cap | at your model provider, then `budget.provider_cap_set: true` |
 
-`holdco doctor` must pass before anything runs. It checks the config, the guard (real blocked and allowed calls on both engines), the Codex sandbox on this host, keys, projects, the strategy, canaries, the state database.
+`holdco doctor` must pass before anything runs. It checks the config, the guard (real blocked and allowed calls on both engines), the Codex sandbox on this host, keys, projects, the strategy, canaries, the state database, and whether the kernel's own checks are confined on this host (`runtime.check_sandbox`).
 
 ### 2. First run: the smoke test
 
@@ -76,6 +76,8 @@ bunx holdco project checker gap-trade scripts/check.sh 'acceptance/**'   # the p
 ```
 
 **What "done" is checked against.** Beyond `verify`, register the commands that prove specific things (`project check`): a ticket names the ones it must pass (`holdco ticket new --checks e2e`, or the CEO's and seniors' `checks`), the kernel runs them itself after `verify`, and a failure rejects the ticket before any judge is paid. Only you define the commands — agents pick among the names — because the kernel runs them outside the sandbox. Mark the files that define the check (`project checker`): a branch that changes them is checked with the default branch's version, so a change cannot loosen its own check, and its merge comes to you. Every run is kept with the commit and the criteria it ran against (the ticket's drawer, `holdco ticket show`); a verdict counts only for the commit and criteria it judged, so if either changes before the merge, the ticket is judged again first.
+
+**Where those commands run.** `verify` and the named checks run a branch's code, and the kernel runs them itself — by default with its own access: they can read `.holdco/` and write anywhere you can. Set `runtime.check_sandbox: auto` in `company.yaml` and they are confined where the host can (bubblewrap on Linux — install it; sandbox-exec on macOS): the filesystem is read-only except the worktree being checked and a private temporary directory, and `.holdco/`, the env file and your credential directories cannot be read. The kernel tries the sandbox once before trusting it; if it does not hold, `auto` runs unconfined and tells you, and `required` refuses to verify anything until it does. A check that writes elsewhere (a package cache, a shared build directory) fails under confinement with a read-only error: list those paths in `runtime.check_writable` (`~` allowed). The network is not confined. `holdco doctor` says which of these this host is in, and each check run in a ticket's drawer says whether it ran confined. The macOS path has not been exercised by the project's own tests: check doctor's line there before relying on it.
 
 A share is also budget: a project's share of `budget.monthly_usd` is its cap for the month, and once it is spent no new work session starts there until next month or a bigger share (`budget.project_shares: soft` keeps the steering and drops the cap). The dashboard shows spend against cap per project, the stall line says "spent its share" instead of going quiet, and the Operator is told once. `min_tier` per project (Settings → Min tier, or `--min-tier T3`) floors every action there — a payments repository stays Operator-approved while a toy project is autonomous. Two companies on one machine: set `runtime.dashboard_port` on the second.
 
@@ -173,6 +175,8 @@ bunx holdco project checker gap-trade scripts/check.sh 'acceptance/**'   # 프�
 ```
 
 **"완료"를 무엇으로 확인하는가.** `verify` 외에 특정 사실을 증명하는 명령을 등록해 두면(`project check`), 티켓이 통과해야 할 검사를 이름으로 지정하고(`holdco ticket new --checks e2e`, 또는 CEO·시니어의 `checks`), 커널이 `verify` 다음에 직접 실행하며, 실패하면 심판을 부르기 전에 반려합니다. 명령은 운영자만 정의하고 에이전트는 이름만 고릅니다 — 커널이 샌드박스 밖에서 실행하기 때문입니다. 검사 방법을 정의하는 파일을 표시해 두면(`project checker`), 그 파일을 바꾼 브랜치는 기본 브랜치의 버전으로 검사되어 변경이 자기 검사를 느슨하게 만들 수 없고, 그 머지는 운영자에게 옵니다. 모든 실행은 어떤 커밋과 어떤 완료 조건에 대해 돌았는지와 함께 남습니다(티켓 서랍, `holdco ticket show`). 판정은 자신이 본 커밋과 완료 조건에 대해서만 유효하므로, 머지 전에 둘 중 하나가 바뀌면 티켓은 먼저 다시 판정됩니다.
+
+**그 명령이 어디서 도는가.** `verify`와 이름 붙은 검사는 브랜치의 코드를 실행하고, 커널이 직접 돌립니다 — 기본값으로는 커널 자신의 권한 그대로여서 `.holdco/`를 읽고 운영자가 쓸 수 있는 곳 어디든 씁니다. `company.yaml`에 `runtime.check_sandbox: auto`를 두면 호스트가 할 수 있는 곳에서 격리합니다(Linux는 bubblewrap 설치 필요, macOS는 sandbox-exec): 검사 중인 워크트리와 전용 임시 디렉토리 외에는 읽기 전용이고, `.holdco/`·env 파일·자격증명 디렉토리는 읽을 수 없습니다. 커널은 샌드박스를 믿기 전에 한 번 시험합니다. 통하지 않으면 `auto`는 격리 없이 돌리고 알려 주며, `required`는 통할 때까지 아무것도 검증하지 않습니다. 다른 곳에 쓰는 검사(패키지 캐시, 공유 빌드 디렉토리)는 격리 아래에서 읽기 전용 오류로 실패하므로, 그 경로를 `runtime.check_writable`에 적습니다(`~` 가능). 네트워크는 격리하지 않습니다. 이 호스트가 어느 상태인지는 `holdco doctor`가, 각 검사 실행이 격리됐는지는 티켓 서랍이 말해 줍니다. macOS 경로는 프로젝트 자체 테스트로 실행해 본 적이 없으니, 믿기 전에 그곳에서 doctor의 줄을 확인하세요.
 
 배분은 예산이기도 합니다. 프로젝트의 배분 × `budget.monthly_usd`가 그 달의 상한이고, 다 쓰면 다음 달이나 배분을 늘리기 전까지 새 작업 세션이 시작되지 않습니다(`budget.project_shares: soft`면 유도만 하고 상한은 없음). 대시보드는 프로젝트별 지출/상한을 보여주고, 정체 진단은 조용히 멈추는 대신 "배분을 다 씀"이라고 말하며, 운영자에게 한 번 알립니다. 프로젝트별 `min_tier`(설정 → 최소 등급, 또는 `--min-tier T3`)는 그 프로젝트의 모든 행동 등급 하한입니다 — 결제 저장소는 운영자 승인으로, 장난감 프로젝트는 자율로. 한 머신에 회사 둘이면 두 번째에 `runtime.dashboard_port`를 지정합니다.
 

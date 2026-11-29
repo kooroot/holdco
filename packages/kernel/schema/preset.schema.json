@@ -183,6 +183,21 @@
           "type": "string",
           "pattern": "^[1-9][0-9]*(s|m|h|d)$"
         },
+        "check_sandbox": {
+          "type": "string",
+          "enum": [
+            "off",
+            "auto",
+            "required"
+          ]
+        },
+        "check_writable": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "dashboard_port": {
           "type": "integer",
           "minimum": 1024,

@@ -41,6 +41,7 @@ import { clear as clearInterrupt, raise as raiseInterrupt, readControl } from ".
 import { type ExecResult, executorEnv, executorKind, mergeBranch, mergeViaGithub, OUTCOME_UNKNOWN, runAsync, runExecutor } from "./executors.ts"
 import { consoleNotifier, type Notifier } from "./notify.ts"
 import { Org, projectInstructions } from "./org.ts"
+import { decideSandbox, type SandboxDecision, wrap as sandboxWrap } from "./sandbox.ts"
 import { renderDigest } from "./digest.ts"
 import { type SessionBinding, ToolServer, type ToolHost } from "./tools.ts"
 import { changedPaths, createDetachedWorktree, createWorktree, defaultBranch, ensureFirstCommit, provisionDependencies, headOf, removeTicketWorktrees, removeWorktree, syncWithBase, takeFrom, worktreeDir } from "./worktrees.ts"
@@ -56,6 +57,8 @@ export interface SupervisorOptions {
   /** Port for the tool server; 0 = any free port. */
   readonly port?: number
   readonly log?: (line: string) => void
+  /** D96: how the host's check sandbox is found and probed; the real one by default (tests stand in a host without one). */
+  readonly decideSandbox?: typeof decideSandbox
 }
 
 interface Running {
@@ -181,6 +184,9 @@ export class Supervisor {
   /** Tickets whose declared executor is running right now (execute() is re-entered every tick). */
   private readonly executing = new Set<string>()
   private readonly pending = new Set<Promise<void>>()
+  private readonly decideSandbox: typeof decideSandbox
+  /** D96: how this host confines the kernel's checks, decided (and probed) once per run of the supervisor and per mode. */
+  private sandboxDecision: { mode: string; decision: SandboxDecision } | undefined
   /** D90: the kernel's own check runs (verify and named checks) still in flight; awaited by drain(). */
   private readonly checking = new Set<Promise<void>>()
   /** Aborted by stop(): a check has no effect outside its worktree, so it is killed at once rather than given a grace. */
@@ -201,6 +207,7 @@ export class Supervisor {
     this.store = opts.store ?? Store.open(opts.companyRoot)
     this.now = opts.now ?? (() => Date.now())
     this.notifier = opts.notifier ?? consoleNotifier
+    this.decideSandbox = opts.decideSandbox ?? decideSandbox
     this.engines = opts.engines
     this.env = opts.env ?? process.env
     this.log = opts.log ?? ((l) => console.log(l))
@@ -535,6 +542,23 @@ export class Supervisor {
     if (review?.decision === "concur" || this.config.modules.executive !== "ceo+coo") {
       this.store.inboxAdd("t3", t.id, { title: (p?.proposal as Proposal | undefined)?.title ?? t.title, tier, proposal: p?.proposal, review: p?.review, recommendation: review?.decision === "concur" ? "CEO proposes, COO concurs" : "CEO proposes", why_now: (p?.proposal as Proposal | undefined)?.why_now ?? t.why, default: `reject after ${this.config.policy.inbox.timeout}` }, now, review?.decision === "object" && this.isCore(t) ? "urgent" : "routine")
     }
+  }
+
+  /**
+   * D96: the sandbox for the kernel's own check commands on this host. Probed once; the Operator is told once when
+   * `auto` has to run unconfined. `required` without a working sandbox throws, and the ticket is blocked with the reason.
+   */
+  private checkSandbox(): SandboxDecision {
+    const mode = this.config.runtime.check_sandbox ?? "off"
+    if (this.sandboxDecision?.mode !== mode) {
+      const decision = this.decideSandbox(mode)
+      this.sandboxDecision = { mode, decision }
+      this.log(`check sandbox (${mode}): ${decision.detail}`)
+      if (mode === "auto" && decision.kind === undefined) void this.notifier.send("warning", this.say(`the kernel's checks run unconfined on this host: ${decision.detail}`, `이 호스트에서는 커널 검사가 격리 없이 실행됩니다: ${decision.detail}`))
+    }
+    const { decision } = this.sandboxDecision
+    if (mode === "required" && decision.kind === undefined) throw new Error(`runtime.check_sandbox is required and ${decision.detail}`)
+    return decision
   }
 
   /** D90: why the latest verdict no longer covers what would be executed, or undefined. Verdicts from before D90 carry no subject and are not judged here. */
@@ -1781,6 +1805,15 @@ export class Supervisor {
       const overlaid = paths.filter((p) => matchesGlob(p, project.checker ?? []))
       const env = sessionEnv(this.config, assignmentFor(this.config, "verification").engine, this.env)
       const timeout = durationMs(project.verify_timeout ?? "10m")
+      // D96: the commands run a branch's code; where the host can, they write only to this worktree and cannot read what no session may read
+      const sandbox = this.checkSandbox()
+      const home = this.env["HOME"] ?? "/tmp"
+      const gitDir = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd, encoding: "utf8" }).stdout.trim()
+      const confine = (argv: ReadonlyArray<string>): ReadonlyArray<string> => sandbox.kind === undefined ? argv : sandboxWrap(sandbox.kind, argv, {
+        writable: [cwd, ...(gitDir ? [gitDir] : []), ...(this.config.runtime.check_writable ?? []).map((w) => w.replace(/^~/, home))],
+        denyRead: [...UNREADABLE.map((u) => NodePath.join(this.root, u).replace(/\/$/, "")), ...HOST_DENY_READ.map((h) => h.replace(/^~/, home))],
+        readable: [repo],
+      })
       const mine = () => { const cur = this.store.ticket(t.id); return cur?.state === "ready_for_verification" && cur.lease_holder === sessionId }
       const giveUp = () => { this.store.releaseLease(t.id, sessionId); this.running.delete(sessionId); removeWorktree(repo, `v-${t.id}`) } // the next attempt gets a fresh checkout of the branch head
       const run = (async () => {
@@ -1789,11 +1822,11 @@ export class Supervisor {
         let verifyTail = ""
         for (const [name, argv] of commands) {
           const started = Date.now()
-          const r = await runAsync(argv, cwd, env, timeout, this.checkAbort.signal)
+          const r = await runAsync(confine(argv), cwd, env, timeout, this.checkAbort.signal)
           if (this.stopping || !mine()) return // stop() killed it: the ticket stays ready for the next supervisor to verify afresh
           const ok = r.status === 0 && !r.error
           const tail = (r.stdout + (r.stderr ? `\n${r.stderr}` : "")).trim().split("\n").slice(-40).join("\n").slice(-4000)
-          this.store.addCheckRun({ ticket_id: t.id, session_id: sessionId, at: this.now(), name, command: renderVerify(argv), passed: ok, exit_code: r.status ?? null, duration_ms: Date.now() - started, commit_sha: head, statement, overlaid, tail })
+          this.store.addCheckRun({ ticket_id: t.id, session_id: sessionId, at: this.now(), name, command: renderVerify(argv), passed: ok, exit_code: r.status ?? null, duration_ms: Date.now() - started, commit_sha: head, statement, overlaid, tail, sandbox: sandbox.kind ?? "none" })
           if (!ok) {
             const end = this.now()
             const what = name === "verify" ? "verify" : `check '${name}'`

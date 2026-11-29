@@ -135,7 +135,7 @@ export const TicketDetail = Schema.Struct({
   cost: Num,
   /** D90: the statement hash of the ticket now, and every check the kernel ran for it (which commit, which statement). */
   statement: Str,
-  check_runs: Schema.Array(Schema.Struct({ id: Num, session_id: Str, at: Num, name: Str, command: Str, passed: Bool, exit_code: NullNum, duration_ms: Num, commit_sha: Str, statement: Str, overlaid: Schema.Array(Str) })),
+  check_runs: Schema.Array(Schema.Struct({ id: Num, session_id: Str, at: Num, name: Str, command: Str, passed: Bool, exit_code: NullNum, duration_ms: Num, commit_sha: Str, statement: Str, overlaid: Schema.Array(Str), sandbox: Str })),
 })
 export type TicketDetail = typeof TicketDetail.Type
 

@@ -88,7 +88,7 @@ export const Drawer = ({ id, onClose }: { id: string; onClose: () => void }) => 
                       {d.label ? <div {...cn(ui.small(), ui.muted())}>{tr("You graded it {v} on {t}", { v: d.label.operator_verdict, t: clock(d.label.at) })}</div> : null}</div></Card>
                   ) : d.verdict_hidden ? <div {...cn(ui.small(), ui.muted())}>{tr("Verdict withheld until you grade this ticket in the audit.")}</div> : null}
                   {runs.length ? (
-                    <Card pad><div {...ui.stack()}><div {...ui.row()}><b>{tr("Checks run by the kernel")}</b><span {...cn(ui.muted(), ui.small())}>{tr("commit {c}", { c: runs[0]!.commit_sha.slice(0, 8) })}{runs[0]!.statement !== d.statement ? ` · ${tr("made against earlier criteria")}` : ""}</span></div>
+                    <Card pad><div {...ui.stack()}><div {...ui.row()}><b>{tr("Checks run by the kernel")}</b><span {...cn(ui.muted(), ui.small())}>{tr("commit {c}", { c: runs[0]!.commit_sha.slice(0, 8) })}{runs[0]!.statement !== d.statement ? ` · ${tr("made against earlier criteria")}` : ""} · {tr(runs.every((r) => r.sandbox !== "none") ? "confined" : "not confined")}</span></div>
                       {runs.map((r) => <div key={r.id} {...ui.row()} style={{ gap: 6 }}><Pill tone={r.passed ? "ok" : "bad"} mono>{r.name}</Pill><Code>{r.command}</Code><span {...cn(ui.small(), ui.muted())}>{r.passed ? tr("passed") : tr("exit {n}", { n: r.exit_code ?? "—" })} · {(r.duration_ms / 1000).toFixed(1)}s</span></div>)}
                       {runs[0]!.overlaid.length ? <div {...cn(ui.small(), ui.muted())}>{tr("Checked with the default branch's version of: {p}", { p: runs[0]!.overlaid.join(", ") })}</div> : null}</div></Card>
                   ) : null}

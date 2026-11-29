@@ -138,6 +138,15 @@ const Runtime = Schema.Struct({
    * retry has feedback to act on and starts at once.
    */
   retry_backoff: Schema.optionalKey(Duration),
+  /**
+   * D96: whether the kernel confines its own check commands (`verify`, the checks a ticket names) with the host's
+   * sandbox: writes only to the worktree under check, no read of `.holdco/`, the env file or host credentials.
+   * `off` (default): unconfined, as before. `auto`: confined where the host's sandbox passes the kernel's probe,
+   * unconfined and reported elsewhere. `required`: a host without a working sandbox runs no check; tickets block.
+   */
+  check_sandbox: Schema.optionalKey(Schema.Literals(["off", "auto", "required"])),
+  /** D96: extra absolute paths (a leading `~` is the home directory) a confined check may write, such as a toolchain's cache. */
+  check_writable: Schema.optionalKey(Schema.Array(Text)),
   /** D71: the dashboard's port (default 7117); two companies on one machine need two. */
   dashboard_port: Schema.optionalKey(IntIn(1024, 65535)),
 })

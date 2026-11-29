@@ -28,6 +28,7 @@ import { assignments, authMode, CompanyConfig, ENGINE_IDS, type EngineId, Preset
 import { loadOperatorEnv } from "./cli/env.ts"
 import { createFromAnswers, runWizard, WizardFailed } from "./cli/wizard.ts"
 import { compensations } from "./engine/compensation.ts"
+import { decideSandbox } from "./supervisor/sandbox.ts"
 import type { Engine } from "./engine/types.ts"
 import { Brief } from "./protocol/brief.ts"
 import { Return } from "./protocol/return.ts"
@@ -245,6 +246,13 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
       } else {
         add(`engine '${id}' subscription login`, false, "adapter cannot check login status")
       }
+    }
+    // D96: is the kernel's own check sandbox what company.yaml asks for, on this host?
+    {
+      const mode = config.runtime.check_sandbox ?? "off"
+      const decision = decideSandbox(mode)
+      if (mode === "off") add(`kernel checks confined (${decision.detail})`, false, "verify and checks run a branch's code with the kernel's own access; set runtime.check_sandbox: auto", true)
+      else add(`kernel checks confined (${decision.detail})`, decision.kind !== undefined, mode === "required" ? "runtime.check_sandbox is required: no ticket can be verified on this host until a sandbox works" : "checks run unconfined here; install bubblewrap (Linux), or keep auto and accept it", mode !== "required")
     }
     add("operator.github is set", config.operator.github !== "OPERATOR", "create-holdco --github <handle>, or edit company.yaml and CODEOWNERS")
     for (const ch of config.alerts.channels) {

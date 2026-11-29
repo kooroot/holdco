@@ -5,6 +5,7 @@
  *   CAUGHT   the test failed with the mechanism removed: the test really guards it
  *   ESCAPED  the test still passed: it does not guard what it claims to
  *   STALE    the change no longer applies (the code moved) or the test name matches nothing: fix the table
+ *   SKIPPED  the row's test cannot run on this host (it says why): neither a pass nor a failure of the table
  *
  * A new invariant comes with a row here. The table is not part of `bun run check`: it rewrites source files while
  * it runs (and restores them), so it is run on purpose, on a clean tree, before a change to any of these paths lands.
@@ -15,6 +16,7 @@
 import { spawnSync } from "node:child_process"
 import { readFileSync, writeFileSync } from "node:fs"
 import * as NodePath from "node:path"
+import { decideSandbox } from "../src/supervisor/sandbox.ts"
 
 interface Mutation {
   /** What is removed, in a few words. */
@@ -30,6 +32,8 @@ interface Mutation {
   /** Test file, relative to the repository root, and a pattern for `bun test -t`. */
   readonly test: string
   readonly match: string
+  /** For a row whose test only runs on some hosts: why it cannot run here, or undefined when it can. */
+  readonly unless?: () => string | undefined
 }
 
 const SUPERVISOR = "packages/kernel/src/supervisor/supervisor.ts"
@@ -110,9 +114,20 @@ export const MUTATIONS: ReadonlyArray<Mutation> = [
     find: "    if (t.not_before !== null && t.not_before > now) return // D94: backing off after a session that crashed\n", replace: "",
     test: SUPERVISOR_TEST, match: "the retries wait 5m, then 10m",
   },
+  {
+    name: "sandbox: a check runs unwrapped although the host has a sandbox", decision: "D96", file: SUPERVISOR,
+    find: "await runAsync(confine(argv), cwd, env, timeout, this.checkAbort.signal)", replace: "await runAsync(argv, cwd, env, timeout, this.checkAbort.signal)",
+    test: SUPERVISOR_TEST, match: "auto, on a host whose sandbox passes the probe",
+    unless: () => { const d = decideSandbox("auto"); return d.kind === undefined ? d.detail : undefined },
+  },
+  {
+    name: "sandbox: required, with no sandbox, runs the check anyway", decision: "D96", file: SUPERVISOR,
+    find: 'if (mode === "required" && decision.kind === undefined) throw new Error(', replace: "if (false) throw new Error(",
+    test: SUPERVISOR_TEST, match: "required, on a host with no working sandbox",
+  },
 ]
 
-type Outcome = "CAUGHT" | "ESCAPED" | "STALE"
+type Outcome = "CAUGHT" | "ESCAPED" | "STALE" | "SKIPPED"
 
 const occurrences = (text: string, part: string): number => text.split(part).length - 1
 
@@ -122,6 +137,8 @@ export const runMutation = (root: string, m: Mutation): { outcome: Outcome; deta
   const original = readFileSync(path, "utf8")
   const n = occurrences(original, m.find)
   if (n !== 1) return { outcome: "STALE", detail: `the text to change occurs ${n} times in ${m.file}, not once` }
+  const cannot = m.unless?.()
+  if (cannot !== undefined) return { outcome: "SKIPPED", detail: `its test does not run on this host: ${cannot}` }
   const restore = () => writeFileSync(path, original)
   process.once("SIGINT", restore)
   process.once("SIGTERM", restore)
@@ -144,13 +161,13 @@ if (import.meta.main) {
   const only = process.argv[2]?.toLowerCase()
   const rows = MUTATIONS.filter((m) => only === undefined || m.name.toLowerCase().includes(only) || m.decision.toLowerCase() === only)
   if (rows.length === 0) { process.stderr.write(`no mutation matches '${only}'\n`); process.exit(2) }
-  const counts: Record<Outcome, number> = { CAUGHT: 0, ESCAPED: 0, STALE: 0 }
+  const counts: Record<Outcome, number> = { CAUGHT: 0, ESCAPED: 0, STALE: 0, SKIPPED: 0 }
   for (const m of rows) {
     const started = Date.now()
     const { outcome, detail } = runMutation(root, m)
     counts[outcome]++
     process.stdout.write(`${outcome.padEnd(7)} ${m.decision.padEnd(4)} ${m.name}  [${((Date.now() - started) / 1000).toFixed(1)}s]${outcome === "CAUGHT" ? "" : `\n        ${detail}`}\n`)
   }
-  process.stdout.write(`MUTATIONS caught=${counts.CAUGHT} escaped=${counts.ESCAPED} stale=${counts.STALE}\n`)
+  process.stdout.write(`MUTATIONS caught=${counts.CAUGHT} escaped=${counts.ESCAPED} stale=${counts.STALE}${counts.SKIPPED ? ` skipped=${counts.SKIPPED}` : ""}\n`)
   process.exit(counts.ESCAPED + counts.STALE > 0 ? 1 : 0)
 }

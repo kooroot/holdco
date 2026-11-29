@@ -271,10 +271,10 @@ describe("what was judged is on record (D90)", () => {
     s.addVerdict({ ticket_id: t.id, session_id: "old", at: 1, verdict: "approve", overall: 4, confidence: "high", payload: {} })
     expect(s.verdictFor(t.id)).toMatchObject({ commit_sha: null, statement: null }) // a verdict from before subjects were recorded
     s.setSubject(t.id, { commit_sha: "abc", statement: statementHash(t) })
-    s.addCheckRun({ ticket_id: t.id, session_id: "s1", at: 2, name: "verify", command: "bun test", passed: false, exit_code: 1, duration_ms: 1200, commit_sha: "abc", statement: statementHash(t), overlaid: ["scripts/check.sh"], tail: "1 fail" })
+    s.addCheckRun({ ticket_id: t.id, session_id: "s1", at: 2, name: "verify", command: "bun test", passed: false, exit_code: 1, duration_ms: 1200, commit_sha: "abc", statement: statementHash(t), overlaid: ["scripts/check.sh"], tail: "1 fail", sandbox: "bwrap" })
     s.addVerdict({ ticket_id: t.id, session_id: "judge-session", at: 3, verdict: "approve", overall: 4, confidence: "high", payload: {} })
     expect(s.verdictFor(t.id)).toMatchObject({ commit_sha: "abc", statement: statementHash(t) })
-    expect(s.checkRuns(t.id)).toEqual([expect.objectContaining({ name: "verify", command: "bun test", passed: false, exit_code: 1, duration_ms: 1200, commit_sha: "abc", overlaid: ["scripts/check.sh"], tail: "1 fail" })])
+    expect(s.checkRuns(t.id)).toEqual([expect.objectContaining({ name: "verify", command: "bun test", passed: false, exit_code: 1, duration_ms: 1200, commit_sha: "abc", overlaid: ["scripts/check.sh"], tail: "1 fail", sandbox: "bwrap" })])
     expect(s.checkRuns("ENG-99")).toEqual([])
   })
   test("a verified or approval-waiting ticket can go back to Verification, and nowhere new otherwise", () => {

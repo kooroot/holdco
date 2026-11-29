@@ -45,8 +45,8 @@ store.db.run("UPDATE tickets SET branch='t/ENG-3', approval_stage='inbox', updat
 {
   const subject = { commit_sha: git(app, "rev-parse", "t/ENG-3"), statement: statementHash(t1) }
   store.setSubject(t1.id, subject)
-  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 60_000, name: "verify", command: "bun test", passed: true, exit_code: 0, duration_ms: 8400, overlaid: [], tail: "12 pass", ...subject })
-  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 30_000, name: "e2e", command: "bun run e2e", passed: true, exit_code: 0, duration_ms: 41200, overlaid: [], tail: "3 flows ok", ...subject })
+  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 60_000, name: "verify", command: "bun test", passed: true, exit_code: 0, duration_ms: 8400, overlaid: [], tail: "12 pass", sandbox: "bwrap", ...subject })
+  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 30_000, name: "e2e", command: "bun run e2e", passed: true, exit_code: 0, duration_ms: 41200, overlaid: [], tail: "3 flows ok", sandbox: "bwrap", ...subject })
 }
 store.addVerdict({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H, verdict: "approve", overall: 3.6, confidence: "high", payload: { summary: "Fee and currency are applied consistently; the new test covers settle(). Docs updated.", failures: [], gates: [{ gate: "ci-green", passed: true, evidence: "bun test: 12 pass" }] } })
 store.setProposal(t1.id, { ticket: t1.id, title: "Merge settlement fee", decision: "Merge t/ENG-3 into main", goal: "net amount at checkout", alternatives_rejected: ["leave fee implicit"], expected_cost: "$0 (merge)", rollback_plan: "holdco rollback reverts the merge commit", why_now: "blocks the seller onboarding objective", risk: "low; verified, 1 file + test", reversibility: "24h challenge window", evidence: ["verdict approve 3.6/4"] }, false, now - 2 * H)

@@ -263,6 +263,8 @@ export interface CheckRun {
   readonly statement: string
   /** Checker paths the branch changed, for which the default branch's version was used. */
   readonly overlaid: ReadonlyArray<string>
+  /** D96: what confined the command: `bwrap`, `seatbelt`, or `none`. */
+  readonly sandbox: string
   readonly tail: string
 }
 
@@ -351,6 +353,7 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, ddl:
   ["verdicts", "statement", "TEXT"],
   ["tickets", "not_before", "INTEGER"],
   ["tickets", "key", "TEXT"],
+  ["check_runs", "sandbox", "TEXT NOT NULL DEFAULT 'none'"],
   ["ticket_comments", "seen_at", "INTEGER"],
   ["ticket_comments", "seen_via", "TEXT"],
   // D85: an action is recorded as `started` before its external command runs, so a crash leaves evidence
@@ -821,8 +824,8 @@ export class Store {
     return this.db.query<{ verdict: string; overall: number; confidence: string; at: number; payload: string; commit_sha: string | null; statement: string | null }, [string]>("SELECT verdict, overall, confidence, at, payload, commit_sha, statement FROM verdicts WHERE ticket_id = ? ORDER BY id DESC LIMIT 1").get(ticketId) ?? undefined
   }
   addCheckRun(r: Omit<CheckRun, "id">) {
-    this.db.run("INSERT INTO check_runs(ticket_id, session_id, at, name, command, passed, exit_code, duration_ms, commit_sha, statement, overlaid, tail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      [r.ticket_id, r.session_id, r.at, r.name, r.command, r.passed ? 1 : 0, r.exit_code, r.duration_ms, r.commit_sha, r.statement, JSON.stringify(r.overlaid), r.tail])
+    this.db.run("INSERT INTO check_runs(ticket_id, session_id, at, name, command, passed, exit_code, duration_ms, commit_sha, statement, overlaid, tail, sandbox) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [r.ticket_id, r.session_id, r.at, r.name, r.command, r.passed ? 1 : 0, r.exit_code, r.duration_ms, r.commit_sha, r.statement, JSON.stringify(r.overlaid), r.tail, r.sandbox])
   }
   /** Every check the kernel ran for a ticket, oldest first. */
   checkRuns(ticketId: string): Array<CheckRun> {

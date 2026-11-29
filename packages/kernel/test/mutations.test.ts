@@ -31,6 +31,8 @@ describe("the mutation table (D95)", () => {
     const before = read(self)
     expect(runMutation(root, { name: "x", decision: "D0", file: self, find: "this text is not in the " + "file", replace: "y", test: self, match: "anything" })).toMatchObject({ outcome: "STALE" })
     expect(runMutation(root, { name: "x", decision: "D0", file: self, find: "MARKER-" + "ONE", replace: "MARKER-" + "ONE ", test: self, match: "no test is called this at all" }).outcome).toBe("STALE")
+    // a row whose test cannot run on this host is SKIPPED with the reason, before anything is rewritten
+    expect(runMutation(root, { name: "x", decision: "D0", file: self, find: "MARKER-" + "ONE: rewritten", replace: "y", test: self, match: "anything", unless: () => "no sandbox here" })).toEqual({ outcome: "SKIPPED", detail: "its test does not run on this host: no sandbox here" })
     expect(read(self)).toBe(before)
   })
 

@@ -16,6 +16,7 @@ import { statementHash, Store } from "../src/store/store.ts"
 import { STEER_HEADING, STEER_NOTICE, Supervisor } from "../src/supervisor/supervisor.ts"
 import { raise, readControl, clear } from "../src/supervisor/control.ts"
 import { DEFAULT_SCRIPTS, FakeEngine, type Script } from "./fake-engine.ts"
+import { decideSandbox } from "../src/supervisor/sandbox.ts"
 import { hashText } from "../src/supervisor/i18n.ts"
 import { projectProgress } from "../src/supervisor/roadmap.ts"
 import { budgetMode } from "../src/config/company.ts"
@@ -1760,6 +1761,103 @@ describe("the same key is the same ticket (D94)", () => {
     expect(seen[`follow:${o}`].id).not.toBe(o)
     expect(store.allTickets().filter((t) => t.key === "ceo/m1/rate-limit").length).toBe(1)
     await made.sup.stop()
+  })
+})
+
+describe("the kernel's checks are confined where the host can (D96)", () => {
+  /** The sandbox this host really has, probed: the confinement test runs only where there is one, and the `required` test only where there is none. */
+  const hostSandbox = decideSandbox("auto").kind
+  const sandboxRaw = (mode: string) => (raw: Record<string, unknown>) => {
+    ;(raw["runtime"] as Record<string, unknown>)["check_sandbox"] = mode
+  }
+  const senior: Script = async ({ spec, call, git: g }) => {
+    writeFileSync(NodePath.join(spec.cwd, "f.md"), "x\n")
+    g("add", "-A"); g("commit", "-qm", "work")
+    const t = (await call("ticket_get", { id: spec.ticketId })) as { branch: string }
+    await call("ticket_update", { state: "ready_for_verification", note: "done", branch: t.branch, action: "code.merge.app" })
+    return { report: { ticket: spec.ticketId, status: "ready", summary: "ok", branch: t.branch, action: "code.merge.app", changed_paths: ["f.md"], assumptions: [], opened_tickets: [] } }
+  }
+  const open = (store: Store, now: number) => store.createTicket({ department: "engineering", title: "x", goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now }).id
+  /** A verify command as a hostile branch would write it: it reaches for the company's state and writes outside its worktree, then passes. */
+  // (the verification worktree is removed after the verdict, so what the command saw is read from its recorded output)
+  const hostile = (c: ReturnType<typeof company>) => ["sh", "-c", `echo "leaked=[$(cat '${c.dir}/.holdco/secret' 2>/dev/null)]"; echo escaped > '${c.app}/escaped.txt' 2>/dev/null; echo inside > wrote-inside.txt; echo "inside=[$(cat wrote-inside.txt)]"; test -f f.md`]
+  const plant = (c: ReturnType<typeof company>) => { mkdirSync(NodePath.join(c.dir, ".holdco"), { recursive: true }); writeFileSync(NodePath.join(c.dir, ".holdco", "secret"), "dashboard-token\n") }
+
+  test.skipIf(hostSandbox === undefined)("auto, on a host whose sandbox passes the probe: the command passes, writes only inside its worktree and reads nothing under .holdco/", async () => {
+    const c = company("sandbox-auto", sandboxRaw("auto"))
+    plant(c)
+    ;(c.config.projects[0] as { verify?: ReadonlyArray<string> }).verify = hostile(c)
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 4)
+    const run = store.checkRuns(id).at(-1)!
+    expect(run).toMatchObject({ name: "verify", passed: true, sandbox: hostSandbox as string })
+    expect(run.tail).toContain("inside=[inside]") // its own worktree is writable
+    expect(existsSync(NodePath.join(c.app, "escaped.txt"))).toBe(false) // the project's main checkout is not
+    expect(run.tail).toContain("leaked=[]") // and .holdco/ could not be read
+    expect(engine.runs.some((r) => r.role.kind === "verification")).toBe(true) // a confined pass is a pass: the judge runs
+    await sup.stop()
+  })
+
+  test("off (the default): the same command runs with the kernel's own access, and the record says so", async () => {
+    const c = company("sandbox-off")
+    plant(c)
+    ;(c.config.projects[0] as { verify?: ReadonlyArray<string> }).verify = hostile(c)
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 4)
+    const run = store.checkRuns(id).at(-1)!
+    expect(run).toMatchObject({ name: "verify", passed: true, sandbox: "none" })
+    expect(readFileSync(NodePath.join(c.app, "escaped.txt"), "utf8")).toBe("escaped\n") // what D96 exists to stop
+    expect(run.tail).toContain("leaked=[dashboard-token]")
+    await sup.stop()
+  })
+
+  /** A host with no sandbox the kernel can use, whatever this machine has. */
+  const noSandbox = () => ({ kind: undefined, detail: "this host has no sandbox the kernel can use (bubblewrap on Linux, sandbox-exec on macOS)" })
+  const bare = (c: ReturnType<typeof company>, engine: FakeEngine, clock: { now: number }) => {
+    const store = new Store(":memory:")
+    const sent: Array<string> = []
+    const sup = new Supervisor({ companyRoot: c.dir, config: c.config, engines: new Map([["claude", engine]]), store, now: () => clock.now, notifier: { send: async (s, t) => void sent.push(`${s}: ${t}`), heartbeat: async () => {} }, env: { PATH: process.env["PATH"], HOME: base }, port: 0, log: () => {}, decideSandbox: noSandbox })
+    return { sup, store, sent }
+  }
+
+  test("required, on a host with no working sandbox: no check runs and the ticket is blocked with the reason", async () => {
+    const c = company("sandbox-required", sandboxRaw("required"))
+    ;(c.config.projects[0] as { verify?: ReadonlyArray<string> }).verify = ["sh", "-c", "test -f f.md"]
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior })
+    const { sup, store } = bare(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 4)
+    expect(store.ticket(id)).toMatchObject({ state: "blocked" })
+    expect(store.ticket(id)?.note).toContain("runtime.check_sandbox is required and this host has no sandbox the kernel can use")
+    expect(store.checkRuns(id)).toEqual([])
+    expect(engine.runs.some((r) => r.role.kind === "verification")).toBe(false)
+    await sup.stop()
+  })
+
+  test("auto, on a host with no working sandbox: checks run unconfined, the record says so, and the Operator is told once", async () => {
+    const c = company("sandbox-auto-none", sandboxRaw("auto"))
+    ;(c.config.projects[0] as { verify?: ReadonlyArray<string> }).verify = ["sh", "-c", "test -f f.md"]
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior })
+    const { sup, store, sent } = bare(c, engine, clock)
+    await sup.boot()
+    const first = open(store, clock.now)
+    const second = open(store, clock.now)
+    await cycle(sup, clock, 6)
+    expect(store.checkRuns(first).at(-1)).toMatchObject({ passed: true, sandbox: "none" })
+    expect(store.checkRuns(second).at(-1)).toMatchObject({ passed: true, sandbox: "none" })
+    expect(sent.filter((m) => m.includes("the kernel's checks run unconfined on this host")).length).toBe(1)
+    await sup.stop()
   })
 })
 
