@@ -9,7 +9,7 @@
  * egress allow-list is a separate piece of work. The env passed to the command is already stripped of secrets.
  *
  * Two mechanisms, one per host: bubblewrap on Linux, sandbox-exec (Seatbelt) on macOS. Neither is trusted because it
- * is installed: `probe` runs three commands through the wrapper and looks at the filesystem afterwards, and the
+ * is installed: `probe` runs four commands through the wrapper and looks at the filesystem afterwards, and the
  * sandbox is used only on a host where all three behaved.
  */
 import { spawnSync } from "node:child_process"
@@ -40,12 +40,14 @@ export const detectSandbox = (platform: NodeJS.Platform = process.platform, whic
   platform === "linux" && which("bwrap") ? "bwrap" : platform === "darwin" && which("sandbox-exec") ? "seatbelt" : undefined
 
 /**
- * bubblewrap: the whole filesystem read-only, a private /tmp, the paths that must stay readable bound back, then the
+ * bubblewrap: its own process namespace, the whole filesystem read-only, a private /tmp, the paths that must stay readable bound back, then the
  * writable paths bound over that and the denied ones masked (a directory by an empty tmpfs, a file by /dev/null). Later arguments win, so the denials come last:
  * a denied path inside a writable one stays denied.
  */
 export const bwrapArgv = (argv: ReadonlyArray<string>, p: CheckPolicy): Array<string> => [
-  "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent",
+  // --unshare-pid before --proc: the command gets a /proc of its own processes only. With the host's, a process of the
+  // same user is a way around every mount here (/proc/<pid>/root is that process's unconfined filesystem) and can be signalled.
+  "bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent",
   ...(p.readable ?? []).map(real).filter(existsSync).flatMap((r) => ["--ro-bind", r, r]),
   ...p.writable.map(real).filter(existsSync).flatMap((w) => ["--bind", w, w]),
   ...p.denyRead.map(real).filter(existsSync).flatMap((d) => (isDir(d) ? ["--tmpfs", d] : ["--ro-bind", "/dev/null", d])),
@@ -77,11 +79,12 @@ export interface ProbeResult {
 }
 
 /**
- * Does the wrapper do, on this host, what the kernel asks of it? Three commands in a scratch directory, each judged
+ * Does the wrapper do, on this host, what the kernel asks of it? Four commands in a scratch directory, each judged
  * by what is on disk afterwards rather than by what the command said:
  *   1. a write inside the writable path lands;
  *   2. a write outside it does not;
- *   3. a file under a denied path cannot be read (the command's output does not contain it).
+ *   3. a file under a denied path cannot be read (the command's output does not contain it);
+ *   4. nor can it be read by way of this process's root (`/proc/<pid>/root`), which is outside the sandbox.
  * `run` is the spawn, injected so the judgment can be tested without the binary.
  */
 export const probeSandbox = (kind: SandboxKind, run: (argv: ReadonlyArray<string>) => { status: number | null; stdout: string } = (argv) => {
@@ -105,6 +108,8 @@ export const probeSandbox = (kind: SandboxKind, run: (argv: ReadonlyArray<string
     if (existsSync(NodePath.join(outside, "w"))) return { ok: false, detail: `${kind}: a write outside the writable path went through` }
     const third = sh(`cat ${q(NodePath.join(secret, "s"))}`)
     if (third.stdout.includes(token)) return { ok: false, detail: `${kind}: a file under a denied path was readable` }
+    const fourth = sh(`cat ${q(NodePath.join("/proc", String(process.pid), "root", real(NodePath.join(secret, "s"))))}`)
+    if (fourth.stdout.includes(token)) return { ok: false, detail: `${kind}: a denied path was readable through a host process (/proc/<pid>/root)` }
     return { ok: true, detail: `${kind}: writes confined to the worktree, denied paths unreadable (probed)` }
   } catch (e) {
     return { ok: false, detail: `${kind}: the probe could not run (${String(e)})` }

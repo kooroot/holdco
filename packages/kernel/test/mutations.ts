@@ -125,6 +125,16 @@ export const MUTATIONS: ReadonlyArray<Mutation> = [
     find: 'if (mode === "required" && decision.kind === undefined) throw new Error(', replace: "if (false) throw new Error(",
     test: SUPERVISOR_TEST, match: "required, on a host with no working sandbox",
   },
+  {
+    name: "sandbox: a worktree a check wrote to is kept, and git runs in it again", decision: "D96", file: WORKTREES,
+    find: "  rmSync(dir, { recursive: true, force: true })\n  if (common) rmSync(", replace: "  if (common && false) rmSync(",
+    test: "packages/kernel/test/sandbox.test.ts", match: "a hook planted through the two paths a confined check may write",
+  },
+  {
+    name: "sandbox: the command shares the host's process namespace", decision: "D96", file: "packages/kernel/src/supervisor/sandbox.ts",
+    find: '"bwrap", "--unshare-pid", "--ro-bind"', replace: '"bwrap", "--ro-bind"',
+    test: "packages/kernel/test/sandbox.test.ts", match: "bubblewrap: read-only root and a private /tmp first",
+  },
 ]
 
 type Outcome = "CAUGHT" | "ESCAPED" | "STALE" | "SKIPPED"

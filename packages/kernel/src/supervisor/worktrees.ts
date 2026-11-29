@@ -223,6 +223,21 @@ export const removeWorktree = (repo: string, name: string) => {
   spawnSync("git", ["worktree", "prune"], { cwd: repo })
 }
 
+/**
+ * D96: throw away a worktree that code the kernel does not trust may have written to, without running git inside it.
+ * A confined check may write its worktree and that worktree's git directory; from there it can point git at a
+ * repository of its own (`commondir`, the `.git` file) whose hooks or config the next git command in that directory
+ * would run, unconfined, as the kernel. So the directory and its administrative entry are deleted as files, and git is
+ * run only in the main checkout, to forget what is gone.
+ */
+export const scrapWorktree = (repo: string, name: string) => {
+  const dir = worktreeDir(repo, name)
+  const common = spawnSync("git", ["rev-parse", "--git-common-dir"], { cwd: repo, encoding: "utf8" }).stdout.trim()
+  rmSync(dir, { recursive: true, force: true })
+  if (common) rmSync(NodePath.join(NodePath.resolve(repo, common), "worktrees", name), { recursive: true, force: true })
+  spawnSync("git", ["worktree", "prune"], { cwd: repo })
+}
+
 /** The ticket's own worktree and every junior's (`t-<id>-<brief>`), plus an Improvement worktree of the same id. */
 export const removeTicketWorktrees = (repo: string, ticketId: string) => {
   for (const dir of listWorktrees(repo)) {

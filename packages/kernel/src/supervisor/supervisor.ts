@@ -44,7 +44,7 @@ import { Org, projectInstructions } from "./org.ts"
 import { decideSandbox, type SandboxDecision, wrap as sandboxWrap } from "./sandbox.ts"
 import { renderDigest } from "./digest.ts"
 import { type SessionBinding, ToolServer, type ToolHost } from "./tools.ts"
-import { changedPaths, createDetachedWorktree, createWorktree, defaultBranch, ensureFirstCommit, provisionDependencies, headOf, removeTicketWorktrees, removeWorktree, syncWithBase, takeFrom, worktreeDir } from "./worktrees.ts"
+import { changedPaths, createDetachedWorktree, createWorktree, defaultBranch, ensureFirstCommit, provisionDependencies, headOf, removeTicketWorktrees, removeWorktree, scrapWorktree, syncWithBase, takeFrom, worktreeDir } from "./worktrees.ts"
 
 export interface SupervisorOptions {
   readonly companyRoot: string
@@ -1775,6 +1775,8 @@ export class Supervisor {
     const repo = project?.path ? this.resolveProject(project.path) : this.root
     const role = this.org.role("verification")
     const action = this.config.actions.find((a) => a.id === t.action)
+    // D96: a verification worktree left by a run that was stopped mid-check is not reused: a check may have written to it
+    scrapWorktree(repo, `v-${t.id}`)
     const cwd = t.branch ? createDetachedWorktree(repo, `v-${t.id}`, t.branch) : createDetachedWorktree(repo, `v-${t.id}`, project ? defaultBranch(repo) : this.org.tag)
     const base = t.department === "improvement" ? this.org.tag : defaultBranch(repo)
     const paths = t.branch ? changedPaths(repo, base, t.branch) : []
@@ -1815,7 +1817,7 @@ export class Supervisor {
         readable: [repo],
       })
       const mine = () => { const cur = this.store.ticket(t.id); return cur?.state === "ready_for_verification" && cur.lease_holder === sessionId }
-      const giveUp = () => { this.store.releaseLease(t.id, sessionId); this.running.delete(sessionId); removeWorktree(repo, `v-${t.id}`) } // the next attempt gets a fresh checkout of the branch head
+      const giveUp = () => { this.store.releaseLease(t.id, sessionId); this.running.delete(sessionId); scrapWorktree(repo, `v-${t.id}`) } // the next attempt gets a fresh checkout of the branch head; no git is run in a directory a check wrote to (D96)
       const run = (async () => {
         if (overlaid.length) takeFrom(cwd, base, overlaid)
         const passed: Array<string> = []
@@ -1839,8 +1841,15 @@ export class Supervisor {
           if (name === "verify") verifyTail = tail
           else passed.push(`- ${name}: \`${renderVerify(argv)}\` exit 0`)
         }
-        if (overlaid.length) takeFrom(cwd, head, overlaid) // the judge reads the branch as it is
-        this.launchJudge(t, sessionId, cap, cwd, repo, base, paths, rubricRef, deps, gates, project, [
+        let judgeDeps = deps
+        if (sandbox.kind !== undefined) {
+          // D96: a confined check could write this worktree and its git directory, and so decide what git does here next.
+          // The kernel runs no git in it again: the judge gets a fresh checkout of the head that was checked.
+          scrapWorktree(repo, `v-${t.id}`)
+          createDetachedWorktree(repo, `v-${t.id}`, head || (t.branch as string))
+          judgeDeps = provisionDependencies(cwd, repo, this.log)
+        } else if (overlaid.length) takeFrom(cwd, head, overlaid) // the judge reads the branch as it is
+        this.launchJudge(t, sessionId, cap, cwd, repo, base, paths, rubricRef, judgeDeps, gates, project, [
           ...(project.verify ? [`## ci-green: PASSED by the kernel\nThe kernel ran the project's verify command \`${renderVerify(project.verify)}\` in this worktree: exit 0. Record the ci-green gate as passed with this evidence. Do not run the repository's test command or any other command for ci-green, and never return cannot-score for ci-green: the gate is already executed. Run only commands that a changed file requires and the verify command could not have covered.\nOutput tail:\n${verifyTail || "(none)"}`] : []),
           ...(passed.length ? [`## Checks PASSED by the kernel\nThis ticket requires these registered checks; the kernel ran each against this branch head (${head.slice(0, 12)}). They are executed: cite them as evidence for the done criteria they cover and do not run them again.\n${passed.join("\n")}`] : []),
           ...(overlaid.length ? [`## The branch changes how the project is checked\nPaths: ${overlaid.join(", ")}. The kernel ran the commands above with the default branch's version of those paths, so the passes hold under the checker that was already trusted; the merge needs the Operator's approval. Judge whether the change to the checker itself is warranted by the ticket.`] : []),
