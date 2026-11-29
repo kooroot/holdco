@@ -54,6 +54,9 @@ export type Tier = typeof Tier.Type
 export const CANARY_SAMPLE_DEFAULTS = { min_sessions: 3, min_verdicts: 2 } as const
 
 /** D85: how long a graceful stop waits for running executors before killing them. */
+/** D94: defaults for limits the Operator may set; a limit is the Operator's policy, never a constant buried in the kernel. */
+export const TREE_DEPTH_DEFAULT = 3
+export const DEAD_END_MEMORY_DEFAULT = "90d"
 export const EXECUTOR_STOP_GRACE_DEFAULT = "30s"
 
 export const KERNEL_FLOORS = {
@@ -129,6 +132,12 @@ const Runtime = Schema.Struct({
    */
   executor_stop_grace: Schema.optionalKey(Duration),
   max_attempts: IntIn(1, 10),
+  /**
+   * D94: after a session that ended without moving its ticket (a crash, a timeout, an engine error), wait this long
+   * before the next attempt, doubling with each one. Unset: the next tick, as before. A rejection is not a crash: its
+   * retry has feedback to act on and starts at once.
+   */
+  retry_backoff: Schema.optionalKey(Duration),
   /** D71: the dashboard's port (default 7117); two companies on one machine need two. */
   dashboard_port: Schema.optionalKey(IntIn(1024, 65535)),
 })
@@ -337,12 +346,19 @@ const Policy = Schema.Struct({
     dept_spend_spike_x: Schema.Finite.check(Schema.isGreaterThan(1)),
     loop_threshold: Schema.Int.check(Schema.isGreaterThanOrEqualTo(2)),
   }),
-  delegation: Schema.Struct({ max_iterations: IntIn(1, 5), restate_threshold: Duration }),
+  delegation: Schema.Struct({
+    max_iterations: IntIn(1, 5),
+    restate_threshold: Duration,
+    /** D89/D94: how deep a ticket may be split into parts (a root is depth 0); deeper work goes back to the CEO. Default `TREE_DEPTH_DEFAULT`. */
+    max_depth: Schema.optionalKey(IntIn(1, 8)),
+  }),
   executive: Schema.Struct({
     ceo_cycle: Duration,
     allocation_shift_t2: Ratio,
     canary_rate: Ratio,
     blocked_after: Duration,
+    /** D89/D94: how long a dead end is shown to the CEO before it opens work. Default `DEAD_END_MEMORY_DEFAULT`. */
+    dead_end_memory: Schema.optionalKey(Duration),
     rubber_stamp_weeks: IntIn(1, 12),
     high_disagreement: Ratio,
   }),

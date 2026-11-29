@@ -64,6 +64,10 @@ export interface Ticket {
   readonly parent: string | null
   /** D88: tickets that must be `done` before this one is worked. */
   readonly needs: ReadonlyArray<string>
+  /** D94: the opener's own name for this ticket, scoped to the opener (`ceo/…`, `<ticket>/…`, `operator/…`); opening the same key again answers this ticket. */
+  readonly key: string | null
+  /** D94: the kernel does not start a session on this ticket before this time (a retry backing off); cleared when it moves. */
+  readonly not_before: number | null
   /** D90: names of the project's registered checks this ticket must pass (company.yaml:projects[].checks). */
   readonly checks: ReadonlyArray<string>
   /** D89: how a declined ticket ended; on a blocked ticket, the dead end its session claims (cleared when it is released). */
@@ -232,7 +236,7 @@ CREATE TABLE IF NOT EXISTS action_log (
 `
 
 const parseTicket = (r: Record<string, unknown>): Ticket =>
-  ({ ...r, done_criteria: JSON.parse(String(r["done_criteria"])) as Array<string>, parent: (r["parent"] as string | null | undefined) ?? null, end_kind: (r["end_kind"] as EndKind | null | undefined) ?? null, end_into: (r["end_into"] as string | null | undefined) ?? null, checks: JSON.parse(String(r["checks"] ?? "[]")) as Array<string>, needs: JSON.parse(String(r["needs"] ?? "[]")) as Array<string> }) as unknown as Ticket
+  ({ ...r, done_criteria: JSON.parse(String(r["done_criteria"])) as Array<string>, parent: (r["parent"] as string | null | undefined) ?? null, key: (r["key"] as string | null | undefined) ?? null, not_before: (r["not_before"] as number | null | undefined) ?? null, end_kind: (r["end_kind"] as EndKind | null | undefined) ?? null, end_into: (r["end_into"] as string | null | undefined) ?? null, checks: JSON.parse(String(r["checks"] ?? "[]")) as Array<string>, needs: JSON.parse(String(r["needs"] ?? "[]")) as Array<string> }) as unknown as Ticket
 
 /**
  * D90: the statement a ticket is judged against — its done criteria and the checks it must pass — as a short hash.
@@ -345,6 +349,8 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, ddl:
   ["tickets", "checks", "TEXT NOT NULL DEFAULT '[]'"],
   ["verdicts", "commit_sha", "TEXT"],
   ["verdicts", "statement", "TEXT"],
+  ["tickets", "not_before", "INTEGER"],
+  ["tickets", "key", "TEXT"],
   ["ticket_comments", "seen_at", "INTEGER"],
   ["ticket_comments", "seen_via", "TEXT"],
   // D85: an action is recorded as `started` before its external command runs, so a crash leaves evidence
@@ -373,6 +379,8 @@ export class Store {
       const cols = this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map((c) => c.name)
       if (!cols.includes(column)) this.db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`)
     }
+    // D94: one ticket per key; created here because the column may only just have been added
+    this.db.run("CREATE UNIQUE INDEX IF NOT EXISTS tickets_key ON tickets(key) WHERE key IS NOT NULL")
     // the key is stable per (ticket, action): every retry of the same action on a ticket carries the same key
     this.db.exec("DROP INDEX IF EXISTS action_log_idem")
     this.db.exec("CREATE INDEX IF NOT EXISTS action_log_idem ON action_log(idem_key) WHERE idem_key IS NOT NULL")
@@ -418,6 +426,7 @@ export class Store {
     parent?: string | null
     needs?: ReadonlyArray<string>
     checks?: ReadonlyArray<string>
+    key?: string | null
     now: number
   }): Ticket {
     const parent = t.parent ?? null
@@ -427,15 +436,20 @@ export class Store {
     const id = this.nextTicketId(t.department)
     const state = t.state ?? "new"
     this.db.run(
-      `INSERT INTO tickets(id, project, department, action, state, priority, title, goal, why, done_criteria, opened_by, milestone, parent, needs, checks, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, t.project ?? null, t.department, t.action ?? null, state, t.priority ?? 3, t.title, t.goal, t.why, JSON.stringify(t.done_criteria), t.opened_by, t.milestone ?? null, parent, JSON.stringify(needs), JSON.stringify([...new Set(t.checks ?? [])]), t.now, t.now],
+      `INSERT INTO tickets(id, project, department, action, state, priority, title, goal, why, done_criteria, opened_by, milestone, parent, needs, checks, key, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, t.project ?? null, t.department, t.action ?? null, state, t.priority ?? 3, t.title, t.goal, t.why, JSON.stringify(t.done_criteria), t.opened_by, t.milestone ?? null, parent, JSON.stringify(needs), JSON.stringify([...new Set(t.checks ?? [])]), t.key ?? null, t.now, t.now],
     )
     this.db.run("INSERT INTO ticket_events(ticket_id, at, actor, from_state, to_state, note) VALUES (?, ?, ?, NULL, ?, ?)", [id, t.now, t.opened_by, state, "opened"])
     return this.ticket(id) as Ticket
   }
   ticket(id: string): Ticket | undefined {
     const r = this.db.query<Record<string, unknown>, [string]>("SELECT * FROM tickets WHERE id = ?").get(id)
+    return r ? parseTicket(r) : undefined
+  }
+  /** D94: the ticket already opened under this key, whatever became of it. */
+  ticketByKey(key: string): Ticket | undefined {
+    const r = this.db.query<Record<string, unknown>, [string]>("SELECT * FROM tickets WHERE key = ?").get(key)
     return r ? parseTicket(r) : undefined
   }
   ticketsIn(states: ReadonlyArray<TicketState>): Array<Ticket> {
@@ -518,7 +532,7 @@ export class Store {
       const held = this.inboxOpen().find((i) => i.ticket_id === id && this.isUnknownOutcomeItem(i))
       if (held) throw new HeldForRecovery(id, t.state, to, held.id)
     }
-    const sets = ["state = ?", "updated_at = ?", "lease_holder = NULL", "lease_expires = NULL", "note = ?"]
+    const sets = ["state = ?", "updated_at = ?", "lease_holder = NULL", "lease_expires = NULL", "note = ?", "not_before = NULL"]
     const vals: Array<unknown> = [to, now, note]
     if (t.state === "blocked" && to === "triaged") {
       sets.push("attempts = 0") // whoever released it (Operator or CEO) made a decision: the ticket gets its attempts back
@@ -636,6 +650,10 @@ export class Store {
     }
     if (sets.length === 0) return
     this.db.run(`UPDATE tickets SET ${sets.join(", ")}, updated_at = ? WHERE id = ?`, [...vals, now, id])
+  }
+  /** D94: hold a ticket back from dispatch until `at` (a retry backing off). Any later move clears it. */
+  notBefore(id: string, at: number) {
+    this.db.run("UPDATE tickets SET not_before = ? WHERE id = ?", [at, id])
   }
   /** Recent ticket events across the company, newest first (the dashboard's activity feed). */
   recentEvents(limit = 40): Array<{ ticket_id: string; at: number; actor: string; from_state: string | null; to_state: string; note: string | null }> {

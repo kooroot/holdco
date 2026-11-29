@@ -49,6 +49,7 @@ done_criteria: [checkable items]
 priority: 1..5              # 1 is highest; default 3
 needs: [ENG-140]            # tickets that must be `done` before this one is started
 parent: ENG-139             # the larger ticket this one is a part of (set by the CEO, the Operator, or `ticket_split`)
+key: ceo/m3/rate-limit      # the opener's own name for the work; opening the same key again answers this ticket
 checks: [e2e]               # registered checks (company.yaml:projects[].checks) the result must pass; the kernel runs them
 end_kind: refuted           # how a declined ticket ended: refuted | barrier | exhausted | merged (end_into) | withdrawn | rejected
 state, approval_stage, attempts, branch, note, interrupt_flag   # maintained by the kernel

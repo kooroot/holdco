@@ -1030,6 +1030,38 @@ describe("split and dead ends (D89)", () => {
     await sup.stop()
   })
 
+  test("how deep a tree may go and how long a dead end is remembered are the Operator's policy, not constants (D94)", async () => {
+    const c = company("limits", (raw) => {
+      const policy = raw["policy"] as Record<string, Record<string, unknown>>
+      policy["delegation"]!["max_depth"] = 1
+      policy["executive"]!["dead_end_memory"] = "1d"
+    })
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let refusal = ""
+    const engine = new FakeEngine({
+      ceo: async () => ({}),
+      senior: async (ctx) => {
+        try { await ctx.call("ticket_split", { parts: [{ title: "deeper", goal: "g", done_criteria: ["c"] }], note: "n" }) } catch (e) { refusal = String(e) }
+        return soloSenior(ctx)
+      },
+    })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    // two dead ends: one from before the Operator's window, one inside it
+    const old = open(store, clock.now - 3 * 86_400_000, "Old idea")
+    store.transition(old, "declined", "ceo", "the vendor dropped that API", clock.now - 2 * 86_400_000, { end_kind: "refuted" })
+    const recent = open(store, clock.now - 7_200_000, "Recent idea")
+    store.transition(recent, "declined", "ceo", "needs a licence we do not hold", clock.now - 3_600_000, { end_kind: "barrier" })
+    const l0 = open(store, clock.now, "root")
+    const l1 = open(store, clock.now, "l1", { parent: l0 })
+    await cycle(sup, clock, 2)
+    expect(refusal).toContain(`${l1} is already 1 deep; a tree is at most 1 deep (policy.delegation.max_depth)`)
+    const ceo = engine.runs.filter((r) => r.role.kind === "ceo" && r.ticketId === "CEO-CYCLE").at(-1)!.prompt
+    expect(ceo).toContain(`- ${recent} [barrier] Recent idea`)
+    expect(ceo).not.toContain("Old idea")
+    await sup.stop()
+  })
+
   test("a senior that cannot do the ticket says so; the CEO confirms it; the dead end is kept with its kind and shown before work is opened", async () => {
     const c = company("deadend")
     const clock = { now: Date.UTC(2026, 9, 26, 9) }
@@ -1589,6 +1621,144 @@ describe("a session does not finish past an unread note (D93)", () => {
     expect((seen["judgeSecond"] as Array<string>).length).toBe(1)
     expect(store.verdictFor(id)?.verdict).toBe("approve")
     expect(store.comments(id).map((n) => n.seen_via)).toEqual(["tool", "tool"])
+    await made.sup.stop()
+  })
+})
+
+describe("a crashed session backs off before the next try (D94)", () => {
+  const backoff = (raw: Record<string, unknown>) => { (raw["runtime"] as Record<string, unknown>)["retry_backoff"] = "5m" }
+  const open = (store: Store, now: number) => store.createTicket({ department: "engineering", title: "x", goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now }).id
+
+  test("with runtime.retry_backoff the retries wait 5m, then 10m; the wait is shown, not reported as a stall", async () => {
+    const c = company("retry-backoff", backoff)
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ senior: async () => { throw new Error("boom") }, ceo: async () => ({}) })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    const tries = () => engine.runs.filter((r) => r.role.kind === "senior").length
+    await cycle(sup, clock, 2) // the first tick's slots go to the CEO's sessions
+    expect(tries()).toBe(1)
+    const firstFailedAt = store.events(id).find((e) => e.note?.startsWith("session ended error"))!.at
+    expect(store.ticket(id)).toMatchObject({ state: "triaged", attempts: 1, not_before: firstFailedAt + 5 * 60_000 })
+    await cycle(sup, clock, 3) // three more minutes: still inside the wait
+    expect(tries()).toBe(1)
+    const { snapshot } = await import("../src/dashboard/api.ts")
+    const snap = snapshot({ root: c.dir, config: () => c.config, store, now: () => clock.now, supervisor: sup, saveConfig: () => {} })
+    expect(snap.waiting.find((w) => w.ticket_id === id)).toMatchObject({ on: "retry", eta: firstFailedAt + 5 * 60_000, detail: "attempt 2", stall: null })
+    await cycle(sup, clock, 3) // past it: the second try, which waits twice as long after failing
+    expect(tries()).toBe(2)
+    const secondFailedAt = store.events(id).filter((e) => e.note?.startsWith("session ended error")).at(-1)!.at
+    expect(store.ticket(id)).toMatchObject({ attempts: 2, not_before: secondFailedAt + 10 * 60_000 })
+    clock.now += 20 * 60_000
+    await cycle(sup, clock, 2) // max_attempts is 2 here: the third failure blocks the ticket, and a blocked ticket waits for nobody
+    expect(store.ticket(id)).toMatchObject({ state: "blocked", not_before: null })
+    await sup.stop()
+  })
+
+  test("a ticket that is backing off is not diagnosed as stalled until its wait is over", async () => {
+    const { diagnose } = await import("../src/supervisor/stalls.ts")
+    const c = company("backoff-stall", backoff)
+    const store = new Store(":memory:")
+    const t0 = Date.UTC(2026, 9, 26, 9)
+    const id = open(store, t0)
+    store.notBefore(id, t0 + 30 * 60_000)
+    const at = (now: number) => diagnose({ config: c.config, store, now, admitReason: () => undefined, lastCeoAt: 0, nextCeoAt: null }, store.ticket(id)!)
+    expect(at(t0 + 20 * 60_000)).toBeUndefined() // quiet for longer than stall_after, but it is waiting on purpose
+    expect(at(t0 + 31 * 60_000)?.reason).toContain("should have started")
+  })
+
+  test("a rejection is not a crash: its retry has feedback to act on and starts at the next tick", async () => {
+    const c = company("backoff-reject", backoff)
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let n = 0
+    const engine = new FakeEngine({
+      ceo: async () => ({}),
+      verification: async ({ spec, call }) => {
+        n++
+        const v = n === 1
+          ? { ticket: spec.ticketId, rubric: "engineering.md#app", verdict: "reject", scores: { correctness: 1 }, overall: 1, confidence: "high", failures: [{ criterion: "tests", evidence: "none" }], gates: [], summary: "no tests" }
+          : { ticket: spec.ticketId, rubric: "engineering.md#app", verdict: "approve", scores: { correctness: 4 }, overall: 4, confidence: "high", failures: [], gates: [{ gate: "ci-green", passed: true, evidence: "ok" }], summary: "fixed" }
+        await call("verdict_submit", { verdict: v })
+        return { report: v }
+      },
+      senior: async ({ spec, call, git: g }) => {
+        writeFileSync(NodePath.join(spec.cwd, `f${n}.md`), "x\n")
+        g("add", "-A"); g("commit", "-qm", "work")
+        const t = (await call("ticket_get", { id: spec.ticketId })) as { branch: string }
+        await call("ticket_update", { state: "ready_for_verification", note: "done", branch: t.branch, action: "code.merge.app" })
+        return { report: { ticket: spec.ticketId, status: "ready", summary: "ok", branch: t.branch, action: "code.merge.app", changed_paths: [], assumptions: [], opened_tickets: [] } }
+      },
+    })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 6)
+    const events = store.events(id)
+    const rejectedAt = events.find((e) => e.to_state === "rejected")!.at
+    const retriedAt = events.filter((e) => e.to_state === "in_progress")[1]!.at
+    expect(retriedAt - rejectedAt).toBeLessThanOrEqual(2 * 60_000)
+    expect(store.ticket(id)?.not_before).toBeNull()
+    await sup.stop()
+  })
+})
+
+describe("the same key is the same ticket (D94)", () => {
+  test("a second ticket_create with a key answers the first ticket, in any state; keys are scoped to the opener", async () => {
+    const c = company("keys")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const seen: Record<string, any> = {}
+    const fields = { department: "engineering", goal: "g", why: "strategy §1", done_criteria: ["c"], project: "app", action: "code.merge.app" }
+    let cycles = 0
+    let store: Store
+    const engine = new FakeEngine({
+      ceo: async (ctx) => {
+        if (ctx.spec.ticketId !== "CEO-CYCLE") return {}
+        cycles++
+        if (cycles === 1) {
+          seen["first"] = await ctx.call("ticket_create", { ...fields, title: "Rate-limit /quote", key: "m1/rate-limit" })
+          seen["dead"] = await ctx.call("ticket_create", { ...fields, title: "Bulk import", key: "m1/bulk-import" })
+          store.transition(seen["dead"].id, "declined", "ceo", "the vendor API has no bulk endpoint", clock.now, { end_kind: "refuted" })
+          seen["other"] = await ctx.call("ticket_create", { ...fields, title: "Docs", key: "m1/docs" })
+          seen["unkeyedA"] = await ctx.call("ticket_create", { ...fields, title: "Unkeyed" })
+          seen["unkeyedB"] = await ctx.call("ticket_create", { ...fields, title: "Unkeyed" })
+        } else if (cycles === 2) {
+          // the cycle was cut short and runs again: the same keys, as a model that lost its place would send them
+          seen["again"] = await ctx.call("ticket_create", { ...fields, title: "Rate-limit the quote endpoint", key: "m1/rate-limit" })
+          seen["deadAgain"] = await ctx.call("ticket_create", { ...fields, title: "Bulk import, second try", key: "m1/bulk-import" })
+        }
+        return {}
+      },
+      senior: async (ctx) => {
+        const t = (await ctx.call("ticket_get", { id: ctx.spec.ticketId })) as { branch: string }
+        // each senior names a follow-up "docs": scoped to its own ticket, so the two do not collide with each other or with the CEO's
+        seen[`follow:${ctx.spec.ticketId}`] = await ctx.call("ticket_create", { ...fields, title: "Document it", key: "m1/docs" })
+        seen[`followAgain:${ctx.spec.ticketId}`] = await ctx.call("ticket_create", { ...fields, title: "Document it", key: "m1/docs" })
+        writeFileSync(NodePath.join(ctx.spec.cwd, `${ctx.spec.ticketId}.md`), "x\n")
+        ctx.git("add", "-A"); ctx.git("commit", "-qm", "work")
+        await ctx.call("ticket_update", { state: "ready_for_verification", note: "done", branch: t.branch, action: "code.merge.app" })
+        return { report: { ticket: ctx.spec.ticketId, status: "ready", summary: "ok", branch: t.branch, action: "code.merge.app", changed_paths: [], assumptions: [], opened_tickets: [] } }
+      },
+    })
+    const made = makeSupervisor(c, engine, clock)
+    store = made.store
+    await made.sup.boot()
+    for (let i = 0; i < 6 && cycles < 2; i++) await cycle(made.sup, clock, 2)
+    expect(cycles).toBeGreaterThanOrEqual(2)
+    // the same key: the first ticket, untouched, and marked as already existing
+    expect(seen["again"]).toMatchObject({ id: seen["first"].id, title: "Rate-limit /quote", existing: true, key: "ceo/m1/rate-limit" })
+    expect(seen["first"].existing).toBeUndefined()
+    // a key whose ticket ended as a dead end is not opened again: the answer says how it ended
+    expect(seen["deadAgain"]).toMatchObject({ id: seen["dead"].id, state: "declined", end_kind: "refuted", note: "the vendor API has no bulk endpoint", existing: true })
+    // without a key nothing is deduplicated
+    expect(seen["unkeyedA"].id).not.toBe(seen["unkeyedB"].id)
+    // seniors: each one's key is its own, and stable across its own calls
+    const a = seen["first"].id, o = seen["other"].id
+    expect(seen[`follow:${a}`].key).toBe(`${a}/m1/docs`)
+    expect(seen[`followAgain:${a}`]).toMatchObject({ id: seen[`follow:${a}`].id, existing: true })
+    expect(seen[`follow:${o}`].id).not.toBe(seen[`follow:${a}`].id)
+    expect(seen[`follow:${o}`].id).not.toBe(o)
+    expect(store.allTickets().filter((t) => t.key === "ceo/m1/rate-limit").length).toBe(1)
     await made.sup.stop()
   })
 })

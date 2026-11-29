@@ -353,7 +353,11 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           const checks = idList(args.flag("checks") ?? "")
           const have = Object.keys(config.projects.find((p) => p.id === project)?.checks ?? {})
           for (const c of checks) if (!have.includes(c)) throw new OperatorError(`check '${c}' is not registered for ${project ?? "this project"} (registered: ${have.join(", ") || "none"}; holdco project check <id> <name> <command>)`)
-          const t = store.createTicket({ department, title, goal, why, done_criteria: criteria, opened_by: "operator", project, action, priority: Number(args.flag("priority") ?? 3), state: "triaged", parent, needs, checks, now })
+          // D94: --key makes the command safe to run twice (a script, a retry): the second run answers the first ticket
+          const key = args.flag("key") ? `operator/${String(args.flag("key")).trim()}` : null
+          const prior = key ? store.ticketByKey(key) : undefined
+          if (prior) { console.log(`${prior.id} already exists for key '${args.flag("key")}' (${prior.state}); nothing opened`); return true }
+          const t = store.createTicket({ department, title, goal, why, done_criteria: criteria, opened_by: "operator", project, action, priority: Number(args.flag("priority") ?? 3), state: "triaged", parent, needs, checks, key, now })
           const hold = store.holdOf(t)
           console.log(`${t.id} opened (triaged) for ${department}${project ? ` on ${project}` : ""}${parent ? `, part of ${parent}` : ""}${hold ? `; starts when ${hold.tickets.join(", ")} ${hold.tickets.length === 1 ? "is" : "are"} done` : ""}`)
         } else if (sub === "list") {
@@ -393,7 +397,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
             throw e
           }
           console.log(`${id} → declined (${store.ticket(id)?.end_kind}${store.ticket(id)?.end_into ? ` into ${store.ticket(id)?.end_into}` : ""})`)
-        } else throw new OperatorError("usage: holdco ticket new --title t [--dept d] [--project p] [--goal g] [--why w] [--criteria 'a; b'] [--action a] [--priority n] [--needs 'a, b'] [--parent id] [--checks 'a, b'] | list | show <id> | link <id> [--needs 'a, b'|none] [--parent id|none] | unblock <id> --note n | decline <id> [--note n] [--kind refuted|barrier|exhausted|merged|withdrawn|rejected] [--into id]")
+        } else throw new OperatorError("usage: holdco ticket new --title t [--dept d] [--project p] [--goal g] [--why w] [--criteria 'a; b'] [--action a] [--priority n] [--needs 'a, b'] [--parent id] [--checks 'a, b'] [--key name] | list | show <id> | link <id> [--needs 'a, b'|none] [--parent id|none] | unblock <id> --note n | decline <id> [--note n] [--kind refuted|barrier|exhausted|merged|withdrawn|rejected] [--into id]")
       } finally {
         store.close()
       }

@@ -69,6 +69,8 @@ export const diagnose = (ctx: StallContext, t: Ticket): StallDiagnosis | undefin
     case "triaged": case "rejected": case "ready_for_verification": {
       if (t.interrupt_flag) return d(L(`paused by interrupt ${t.interrupt_flag}; resume it in Controls`, `인터럽트 ${t.interrupt_flag}로 중지; 제어 화면에서 재개`), "operator")
       if (t.project && ctx.config.projects.find((p) => p.id === t.project)?.paused) return d(L(`project ${t.project} is paused; resume it on Home`, `프로젝트 ${t.project}가 일시정지됨; 홈에서 재개`), "operator")
+      // D94: backing off after a crashed session is waiting too, and says until when
+      if (t.not_before !== null && t.not_before > now) return undefined
       // D88: held by its needs or its parts is waiting, not stalled; the ticket it waits on is diagnosed in its own right
       if (t.state !== "ready_for_verification" && store.holdOf(t)) return undefined
       const why = ctx.admitReason(t)

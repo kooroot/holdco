@@ -18,7 +18,7 @@ import { crossCheck } from "../validate.ts"
 import { CLAIMABLE_ENDS, END_KINDS, type EndKind, LinkError, type Store, type Ticket } from "../store/store.ts"
 import { effectiveTier, UnknownAction } from "../policy/tiers.ts"
 import { projectProgress, setProjectStatus } from "./roadmap.ts"
-import { RESERVED_T3_NAMESPACES } from "../config/company.ts"
+import { RESERVED_T3_NAMESPACES, TREE_DEPTH_DEFAULT } from "../config/company.ts"
 import { OUTCOME_UNKNOWN } from "./executors.ts"
 
 export interface SessionBinding {
@@ -67,8 +67,6 @@ const decode = <S extends Schema.Codec<any, any, never, never>>(schema: S, value
 export class ToolError extends Error {}
 /** D93: the tool calls with which a session gives its ticket up; none of them runs past an unread Operator note. */
 const FINISHING: ReadonlySet<string> = new Set(["ticket_update", "ticket_split", "verdict_submit"])
-/** D89: how deep a ticket may be split (a root is depth 0); deeper work goes back to the CEO. */
-export const MAX_TREE_DEPTH = 3
 /** A roadmap is the few outcomes that matter, not a backlog. */
 export const MAX_MILESTONES = 12
 
@@ -85,7 +83,7 @@ const registeredChecks = (host: ToolHost, project: string | null, raw: unknown):
   for (const n of names) if (!have.includes(n)) throw new ToolError(`check '${n}' is not registered for ${project ?? "this ticket's project"} (registered: ${have.join(", ") || "none"}). Only the Operator registers checks (holdco project check); say in your report which command would prove this, and leave the criterion to the judge meanwhile`)
   return names
 }
-const view = (t: Ticket) => ({ id: t.id, project: t.project, milestone: t.milestone, department: t.department, action: t.action, state: t.state, approval_stage: t.approval_stage, priority: t.priority, title: t.title, goal: t.goal, why: t.why, done_criteria: t.done_criteria, opened_by: t.opened_by, attempts: t.attempts, branch: t.branch, note: t.note, parent: t.parent, needs: t.needs, checks: t.checks, end_kind: t.end_kind, end_into: t.end_into })
+const view = (t: Ticket) => ({ id: t.id, project: t.project, milestone: t.milestone, department: t.department, action: t.action, state: t.state, approval_stage: t.approval_stage, priority: t.priority, title: t.title, goal: t.goal, why: t.why, done_criteria: t.done_criteria, opened_by: t.opened_by, attempts: t.attempts, branch: t.branch, note: t.note, parent: t.parent, needs: t.needs, checks: t.checks, key: t.key, end_kind: t.end_kind, end_into: t.end_into })
 
 export const TOOLS: ReadonlyArray<Tool> = [
   {
@@ -114,10 +112,16 @@ export const TOOLS: ReadonlyArray<Tool> = [
   },
   {
     name: "ticket_create",
-    description: "Open a ticket for any enabled department. It starts as `new` (the CEO triages it; without a CEO, the Operator's inbox). Improvement's tickets for itself are auto-triaged. `needs` orders the work: the ticket is not started until every ticket it needs is `done`, so open the pieces of one outcome together and let the kernel start whichever are ready. `parent` (CEO only) makes it a part of a larger ticket, which is then worked only after all its parts have ended.",
-    input: obj({ department: str("owning department"), title: str("one line"), goal: str("what done looks like"), why: str("why it matters"), done_criteria: { type: "array", items: { type: "string" }, minItems: 1 }, project: str("project id, if any"), action: str("registry action id the result will need, e.g. code.merge.app"), priority: { type: "integer", minimum: 1, maximum: 5 }, milestone: { type: "integer", description: "id of the roadmap milestone this ticket serves (roadmap_get lists them)" }, needs: { type: "array", items: { type: "string" }, description: "ids of tickets that must be done before this one is started" }, parent: str("id of the larger ticket this one is a part of (CEO only)"), checks: { type: "array", items: { type: "string" }, description: "names of the project's registered checks the result must pass; the kernel runs them and a failure rejects the ticket without a judge" } }, ["department", "title", "goal", "why", "done_criteria"]),
+    description: "Open a ticket for any enabled department. It starts as `new` (the CEO triages it; without a CEO, the Operator's inbox). Improvement's tickets for itself are auto-triaged. Give it a `key` and a second call with that key is answered with the first ticket (`existing: true`), whatever state it is in, so a retried session cannot open the same work twice. `needs` orders the work: the ticket is not started until every ticket it needs is `done`, so open the pieces of one outcome together and let the kernel start whichever are ready. `parent` (CEO only) makes it a part of a larger ticket, which is then worked only after all its parts have ended.",
+    input: obj({ department: str("owning department"), title: str("one line"), goal: str("what done looks like"), why: str("why it matters"), done_criteria: { type: "array", items: { type: "string" }, minItems: 1 }, project: str("project id, if any"), action: str("registry action id the result will need, e.g. code.merge.app"), priority: { type: "integer", minimum: 1, maximum: 5 }, milestone: { type: "integer", description: "id of the roadmap milestone this ticket serves (roadmap_get lists them)" }, needs: { type: "array", items: { type: "string" }, description: "ids of tickets that must be done before this one is started" }, parent: str("id of the larger ticket this one is a part of (CEO only)"), checks: { type: "array", items: { type: "string" }, description: "names of the project's registered checks the result must pass; the kernel runs them and a failure rejects the ticket without a judge" }, key: str("your own short name for this piece of work, stable across your retries (e.g. `m3/rate-limit-quote`); opening the same key again answers the ticket that exists instead of making a second one") }, ["department", "title", "goal", "why", "done_criteria"]),
     kinds: ["senior", "improvement", "ceo"],
     run: (a, b, host) => {
+      // D94: the same key from the same opener is the same ticket. The CEO's keys last across its cycles; a senior's
+      // are scoped to the ticket it is working, so two tickets' seniors cannot collide on a common word.
+      const raw = a["key"] === undefined || a["key"] === null ? "" : String(a["key"]).trim()
+      const key = raw ? `${b.kind === "ceo" ? "ceo" : b.ticketId}/${raw}` : null
+      const prior = key ? host.store.ticketByKey(key) : undefined
+      if (prior) return { ...view(prior), existing: true }
       const dept = String(a["department"])
       const enabled = [...host.config.modules.departments, "improvement", "verification"]
       if (!enabled.includes(dept)) throw new ToolError(`department '${dept}' is not enabled`)
@@ -146,7 +150,7 @@ export const TOOLS: ReadonlyArray<Tool> = [
       if (refused) throw new ToolError(refused)
       const checks = registeredChecks(host, project, a["checks"])
       const t = host.store.createTicket({
-        milestone, parent, needs, checks,
+        milestone, parent, needs, checks, key,
         department: dept, title: String(a["title"]), goal: String(a["goal"]), why: String(a["why"]),
         done_criteria: (a["done_criteria"] as Array<string>).map(String), opened_by: b.role, project,
         action: a["action"] === undefined ? null : String(a["action"]), priority: a["priority"] === undefined ? 3 : Number(a["priority"]),
@@ -274,7 +278,7 @@ export const TOOLS: ReadonlyArray<Tool> = [
   },
   {
     name: "ticket_split",
-    description: `Hand your ticket back in parts when it is more than one session's work, or when a piece needs its own verification or another department. Each part becomes a ticket under yours, worked and verified on its own; yours is held until every part has ended and then comes back to a session that is told how each ended, to do what remains for the whole. Order parts with \`after\` (positions of earlier parts in this call, from 0) or \`needs\` (existing ticket ids). Parts start from the project's default branch and do not see your branch: commit what you have first and say in each part what it may rely on. Use juniors (delegate_start) instead for pieces you will integrate in this session. A ticket holds at most \`modules.juniors.max_per_task\` parts and a tree is at most ${MAX_TREE_DEPTH} deep; beyond that, ticket_update → blocked and let the CEO re-plan. After this call your ticket is no longer yours: end with the session report, status \`split\`.`,
+    description: `Hand your ticket back in parts when it is more than one session's work, or when a piece needs its own verification or another department. Each part becomes a ticket under yours, worked and verified on its own; yours is held until every part has ended and then comes back to a session that is told how each ended, to do what remains for the whole. Order parts with \`after\` (positions of earlier parts in this call, from 0) or \`needs\` (existing ticket ids). Parts start from the project's default branch and do not see your branch: commit what you have first and say in each part what it may rely on. Use juniors (delegate_start) instead for pieces you will integrate in this session. A ticket holds at most \`modules.juniors.max_per_task\` parts and a tree is at most \`policy.delegation.max_depth\` deep; beyond that, ticket_update → blocked and let the CEO re-plan. After this call your ticket is no longer yours: end with the session report, status \`split\`.`,
     input: obj({
       parts: { type: "array", minItems: 1, items: obj({ title: str("one line"), goal: str("what done looks like for this part"), done_criteria: { type: "array", items: { type: "string" }, minItems: 1 }, after: { type: "array", items: { type: "integer", minimum: 0 }, description: "positions of earlier parts in this call that must be done first" }, needs: { type: "array", items: { type: "string" }, description: "ids of existing tickets that must be done first" }, department: str("owning department, when not yours (it then waits for CEO triage)"), action: str("registry action the part's result needs, when not your ticket's"), checks: { type: "array", items: { type: "string" }, description: "names of the project's registered checks this part must pass" } }, ["title", "goal", "done_criteria"]) },
       note: str("why it is split this way, and what remains for the whole once the parts are done"),
@@ -290,7 +294,8 @@ export const TOOLS: ReadonlyArray<Tool> = [
       if (have + parts.length > cap) throw new ToolError(`${t.id} would have ${have + parts.length} parts; the limit is ${cap} (modules.juniors.max_per_task). Split into fewer, larger parts, or ticket_update → blocked and let the CEO re-plan`)
       let depth = 0
       for (let p = t.parent; p !== null; p = host.store.ticket(p)?.parent ?? null) depth++
-      if (depth + 1 > MAX_TREE_DEPTH) throw new ToolError(`${t.id} is already ${depth} deep; a tree is at most ${MAX_TREE_DEPTH} deep. Do the work here, or ticket_update → blocked and let the CEO re-plan`)
+      const depthMax = host.config.policy.delegation.max_depth ?? TREE_DEPTH_DEFAULT
+      if (depth + 1 > depthMax) throw new ToolError(`${t.id} is already ${depth} deep; a tree is at most ${depthMax} deep (policy.delegation.max_depth). Do the work here, or ticket_update → blocked and let the CEO re-plan`)
       const enabled = [...host.config.modules.departments, "improvement"]
       const specs = parts.map((p, i) => {
         const title = String(p["title"] ?? "").trim()

@@ -153,6 +153,7 @@ export const snapshot = (ctx: DashboardContext) => {
     const w = (on: string, eta: number | null = null, detail: string | null = null) => ({ ticket_id: t.id, title: t.title, state: t.state, on, eta, detail, stall: stall && stall.owner === "kernel" ? { since: stall.since, reason: stall.reason } : null })
     if (live) return w("session", null, live.role)
     if (t.project && ["triaged", "rejected", "ready_for_verification"].includes(t.state) && config.projects.find((p) => p.id === t.project)?.paused) return w("project_paused", null, t.project)
+    if (t.not_before !== null && t.not_before > now && ["triaged", "rejected", "ready_for_verification"].includes(t.state)) return w("retry", t.not_before, `attempt ${t.attempts + 1}`) // D94
     switch (t.state) {
       case "new": return w("ceo_triage", nextCeo(t.updated_at))
       case "triaged": case "rejected": {

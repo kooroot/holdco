@@ -179,6 +179,10 @@
           "minimum": 1,
           "maximum": 10
         },
+        "retry_backoff": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(s|m|h|d)$"
+        },
         "dashboard_port": {
           "type": "integer",
           "minimum": 1024,
@@ -1058,6 +1062,11 @@
             "restate_threshold": {
               "type": "string",
               "pattern": "^[1-9][0-9]*(s|m|h|d)$"
+            },
+            "max_depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8
             }
           },
           "required": [
@@ -1084,6 +1093,10 @@
               "maximum": 1
             },
             "blocked_after": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(s|m|h|d)$"
+            },
+            "dead_end_memory": {
               "type": "string",
               "pattern": "^[1-9][0-9]*(s|m|h|d)$"
             },

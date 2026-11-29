@@ -147,6 +147,12 @@ describe("operator commands", () => {
     const cid = /^(\S+) opened/.exec(checked.stdout)![1]!
     expect(JSON.parse(holdco("ticket", "show", cid).stdout)).toMatchObject({ checks: ["e2e"], statement: expect.stringMatching(/^[0-9a-f]{16}$/), check_runs: [] })
     expect(holdco("ticket", "decline", cid).status).toBe(0)
+    // D94: --key makes `ticket new` safe to run twice
+    const keyed = holdco("ticket", "new", "--title", "Nightly report", "--key", "nightly-report")
+    const kid = /^(\S+) opened/.exec(keyed.stdout)![1]!
+    expect(holdco("ticket", "new", "--title", "Nightly report again", "--key", "nightly-report").stdout).toContain(`${kid} already exists for key 'nightly-report' (triaged); nothing opened`)
+    expect(JSON.parse(holdco("ticket", "show", kid).stdout)).toMatchObject({ key: "operator/nightly-report", title: "Nightly report" })
+    expect(holdco("ticket", "decline", kid).status).toBe(0)
     expect(holdco("project", "check", "app", "e2e").stdout).toContain("app: check 'e2e' removed")
     expect(holdco("project", "check", "app", "e2e").stderr).toContain("has no check 'e2e'")
     expect(holdco("project", "checker", "app").stdout).toContain("app: checker paths cleared")
