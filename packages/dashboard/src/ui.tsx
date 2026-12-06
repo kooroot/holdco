@@ -69,7 +69,7 @@ export const ui = {
   empty: style({ padding: "36px 20px !custom", textAlign: "center", color: "muted" }),
   emptyTitle: style({ display: "block", color: "ink", fontWeight: 500, marginBottom: "xs" }),
   meter: style({ height: "6px !custom", borderRadius: "sm", backgroundColor: "surface2", overflow: "hidden" }),
-  kv: style({ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "4px 14px !custom", fontSize: "13px !custom", margin: "0 !custom" }),
+  kv: style({ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "4px 14px !custom", alignItems: "baseline", fontSize: "13px !custom", margin: "0 !custom" }),
   dt: style({ color: "muted" }),
   dd: style({ margin: "0 !custom", minWidth: "0 !custom", overflowWrap: "anywhere" }),
   tabs: style({ display: "flex", gap: "2px !custom", borderBottom: line, marginBottom: "md" }),

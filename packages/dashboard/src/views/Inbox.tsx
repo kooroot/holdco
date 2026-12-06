@@ -5,6 +5,7 @@ import { ago, KIND_LABEL, left } from "../format.ts"
 import { useAct, useSnapshot } from "../hooks.ts"
 import { useOpenTicket, useSearchState } from "../nav.ts"
 import { cn, Button, Card, Code, Empty, Head, Kv, Pill, VerdictPill, ui } from "../ui.tsx"
+import { Prose } from "../ticket/Brief.tsx"
 import { t, useLang, tx } from "../i18n.ts"
 
 const st = {
@@ -61,7 +62,7 @@ export const Inbox = () => {
               <div {...st.acts()}><Button tone="ok" sm kbd="a" onClick={() => decide(i.id, "approved")}>{t("Approve")}</Button><Button tone="bad" sm kbd="r" onClick={() => decide(i.id, "rejected")}>{t("Reject")}</Button></div>
               {openIt ? (
                 <div {...st.body()}>
-                  {tk ? <Kv rows={[[t("Ticket"), <><a href="#" {...ui.link()} onClick={(e) => { e.preventDefault(); open(tk.id) }}><Code>{tk.id}</Code></a> {tx(tk.title)} <Pill>{tk.department}</Pill>{tk.action ? <> <Pill mono>{tk.action}</Pill></> : null}</>], [t("Goal"), tx(tk.goal)], ...(tk.branch ? [[t("Branch"), <Code>{tk.branch}</Code>] as [string, React.ReactNode]] : []), ...(v ? [[t("Verdict"), <><VerdictPill verdict={v.verdict} /> {t("{o}/4, {c} confidence — {s}", { o: v.overall, c: v.confidence, s: v.summary })}</>] as [string, React.ReactNode]] : [])]} /> : null}
+                  {tk ? <Kv rows={[[t("Ticket"), <><a href="#" {...ui.link()} onClick={(e) => { e.preventDefault(); open(tk.id) }}><Code>{tk.id}</Code></a> {tx(tk.title)} <Pill>{tk.department}</Pill>{tk.action ? <> <Pill mono>{tk.action}</Pill></> : null}</>], [t("Goal"), <Prose text={tx(tk.goal)} />], ...(tk.branch ? [[t("Branch"), <Code>{tk.branch}</Code>] as [string, React.ReactNode]] : []), ...(v ? [[t("Verdict"), <><VerdictPill verdict={v.verdict} /> {t("{o}/4, {c} confidence — {s}", { o: v.overall, c: v.confidence, s: v.summary })}</>] as [string, React.ReactNode]] : [])]} /> : null}
                   {p ? <div {...st.proposal()}><b>{t("CEO proposes:")}</b> {p.decision}<br /><span {...ui.muted()}>{t("Why now:")}</span> {p.why_now}<br /><span {...ui.muted()}>{t("Cost:")}</span> {p.expected_cost} · <span {...ui.muted()}>{t("Rollback:")}</span> {p.rollback_plan} · <span {...ui.muted()}>{t("Risk:")}</span> {p.risk}{p.alternatives_rejected?.length ? <><br /><span {...ui.muted()}>{t("Rejected alternatives:")}</span> {p.alternatives_rejected.join("; ")}</> : null}</div> : null}
                   {r ? <div {...st.proposal()}><b>{t("COO {d}s:", { d: r.decision ?? "" })}</b> {r.reasoning}</div> : null}
                   {Object.entries(i.payload).filter(([k]) => !["title", "proposal", "review"].includes(k)).map(([k, val]) => <div key={k} {...ui.small()}><span {...ui.muted()}>{k}:</span> {typeof val === "string" ? tx(val) : JSON.stringify(val)}</div>)}

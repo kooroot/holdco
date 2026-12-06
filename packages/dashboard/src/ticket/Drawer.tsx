@@ -5,6 +5,7 @@ import { ago, clock, STATE_LABEL, usd } from "../format.ts"
 import { toast, useAct, useSnapshot, useTicket } from "../hooks.ts"
 import { useNewTicket, useOpenTicket } from "../nav.ts"
 import { cn, Button, Card, Code, Kv, Pill, Tabs, Td, VerdictPill, ui } from "../ui.tsx"
+import { Brief, Prose } from "./Brief.tsx"
 import { Diff } from "./Diff.tsx"
 import { Files } from "./Files.tsx"
 import { Live } from "./Live.tsx"
@@ -20,6 +21,7 @@ const st = {
   at: style({ fontFamily: "mono", fontSize: "11.5px !custom", color: "muted" }),
   nt: style({ color: "muted", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }),
   comment: style({ padding: "10px 12px !custom", backgroundColor: "surface2", borderRadius: "md", fontSize: "13px !custom" }),
+  facts: style({ borderTop: `1px solid ${vars.color.line} !custom`, paddingTop: "md" }),
   by: style({ color: "muted", fontSize: "12px !custom", marginBottom: "2px !custom" }),
 }
 
@@ -75,12 +77,14 @@ export const Drawer = ({ id, onClose }: { id: string; onClose: () => void }) => 
               <Tabs tabs={[["overview", tr("Overview")], ["live", tr(d.sessions.some((x) => x.ended_at === null) ? "Live ●" : "Log")], ["files", tr("Files")], ["diff", tr("Diff")]]} value={tab} onChange={setTab} right={canEdit ? <Button sm onClick={() => { snap.data; setNew(true); sessionStorage.setItem("holdco.edit", id) }}>{tr("Edit")}</Button> : null} />
               {tab === "overview" ? (
                 <div {...ui.stack()}>
-                  <Kv rows={[[tr("Goal"), tx(t.goal)], [tr("Why"), tx(t.why)], [tr("Done when"), <ul {...ui.criteria()}>{t.done_criteria.map((c, i) => <li key={i}>{tx(c)}</li>)}</ul>], ...tree, ...(t.branch ? [[tr("Branch"), <Code>{t.branch}</Code>] as [string, React.ReactNode]] : []), [tr("Cost"), tr("{c} across {n} sessions", { c: usd(d.cost), n: d.sessions.length })], [tr("Attempts"), String(t.attempts)], ...(wait ? [[tr("Waiting on"), `${waitingText(wait)}${etaText(wait, snap.data?.now ?? Date.now()) ? ` · ${etaText(wait, snap.data?.now ?? Date.now())}` : ""}`] as [string, React.ReactNode]] : [])]} />
+                  {/* a blocked ticket opens on the question it waits on; what it asks for is the context for the answer */}
                   {t.state === "blocked" ? (
-                    <Card pad><div {...ui.stack()}><b>{tr("Decision needed")}</b><p {...ui.small()} style={{ whiteSpace: "pre-wrap", margin: 0 }}>{tx(t.note)}</p>
+                    <Card pad><div {...ui.stack()}><b>{tr("Decision needed")}</b><Prose text={tx(t.note)} />
                       <input {...ui.input()} value={decision} onChange={(e) => setDecision(e.target.value)} placeholder={tr("your decision, in one line (the senior reads it)")} />
                       <div {...ui.row()}><Button tone="primary" onClick={() => { if (!decision.trim()) return toast(tr("Write the decision first"), true); void act({ kind: "unblock", id, note: decision.trim() }, tr("Unblocked")).then((r) => r && onClose()) }}>{tr("Unblock with this decision")}</Button><Button tone="bad" onClick={() => { if (confirm(tr("Decline {id}?", { id }))) void act({ kind: "decline", id }, tr("Declined.")).then((r) => r && onClose()) }}>{tr("Decline the ticket")}</Button></div></div></Card>
                   ) : null}
+                  <Brief goal={t.goal} why={t.why} criteria={t.done_criteria} />
+                  <div {...st.facts()}><Kv rows={[...tree, ...(t.branch ? [[tr("Branch"), <Code>{t.branch}</Code>] as [string, React.ReactNode]] : []), [tr("Cost"), tr("{c} across {n} sessions", { c: usd(d.cost), n: d.sessions.length })], [tr("Attempts"), String(t.attempts)], ...(wait ? [[tr("Waiting on"), `${waitingText(wait)}${etaText(wait, snap.data?.now ?? Date.now()) ? ` · ${etaText(wait, snap.data?.now ?? Date.now())}` : ""}`] as [string, React.ReactNode]] : [])]} /></div>
                   {v ? (
                     <Card pad><div {...ui.stack()}><div {...ui.row()}><b>{tr("Verdict")}</b><VerdictPill verdict={v.verdict} /><span {...cn(ui.muted(), ui.small())}>{tr("{o}/4 · {c} confidence", { o: v.overall, c: v.confidence })}</span></div><p {...ui.small()} style={{ margin: 0 }}>{tx(v.payload.summary)}</p>
                       {v.payload.failures?.length ? <ul {...cn(ui.criteria(), ui.small())}>{v.payload.failures.map((f) => <li key={f.criterion}><b>{f.criterion}</b>: {f.evidence}</li>)}</ul> : null}

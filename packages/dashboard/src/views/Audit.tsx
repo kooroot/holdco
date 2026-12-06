@@ -4,6 +4,7 @@ import { style, vars } from "../../zyzz.config.ts"
 import { clock, usd } from "../format.ts"
 import { useAct, useSnapshot, useTicket } from "../hooks.ts"
 import type { Snapshot } from "../api.ts"
+import { Brief } from "../ticket/Brief.tsx"
 import { Diff } from "../ticket/Diff.tsx"
 import { Files } from "../ticket/Files.tsx"
 import { cn, Button, Card, Code, Empty, Head, Kv, Pill, Tabs, ui } from "../ui.tsx"
@@ -49,7 +50,8 @@ const Pane = ({ id, graded, onGrade }: { id: string; graded: Graded | undefined;
     <>
       <div {...st.pane()}>
         <div><div {...ui.row()} style={{ gap: 8 }}><Code>{tk.id}</Code><Pill>{tk.department}</Pill>{tk.action ? <Pill mono>{tk.action}</Pill> : null}<span {...cn(ui.muted(), ui.small())}>{t("{n} sessions, {c}", { n: d.sessions.length, c: usd(d.cost) })}</span></div><h3 {...ui.h3()} style={{ marginTop: 6 }} title={tk.title}>{tx(tk.title)}</h3></div>
-        <Kv rows={[[t("Goal"), tx(tk.goal)], [t("Done when"), <ul {...ui.criteria()}>{tk.done_criteria.map((c, i) => <li key={i}>{tx(c)}</li>)}</ul>], [t("Senior said"), <span {...ui.small()}>{tx(d.events.filter((e) => e.to_state === "ready_for_verification").at(-1)?.note) || "—"}</span>]]} />
+        <Brief goal={tk.goal} criteria={tk.done_criteria} />
+        <Kv rows={[[t("Senior said"), <span {...ui.small()}>{tx(d.events.filter((e) => e.to_state === "ready_for_verification").at(-1)?.note) || "—"}</span>]]} />
         <Tabs tabs={[["diff", t("Diff")], ["files", t("Files")]]} value={tab} onChange={setTab} />
         {tab === "diff" ? (d.diff ? <Diff diff={d.diff} /> : <Empty>{t("No branch to diff.")}</Empty>) : <Files id={id} />}
       </div>
