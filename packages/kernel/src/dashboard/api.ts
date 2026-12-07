@@ -375,7 +375,7 @@ export type Action =
   | { kind: "ticket_edit"; milestone?: number | null; id: string; title?: string; goal?: string; why?: string; criteria?: ReadonlyArray<string>; priority?: number; action?: string | null; project?: string | null; department?: string }
   | { kind: "comment"; id: string; body: string }
   | { kind: "role_set"; role: string; assignment: string }
-  | { kind: "project_add"; path: string; id?: string; class?: ProjectClass; share?: number; verify?: string }
+  | { kind: "project_add"; path: string; id?: string; class?: ProjectClass; share?: number; verify?: string; create?: boolean }
   | { kind: "project_set"; id: string; share?: number; class?: ProjectClass; verify?: string; kill_criteria?: string | null; min_tier?: Tier | null }
   | { kind: "project_shares"; shares: Readonly<Record<string, number>> }
   | { kind: "project_remove"; id: string; force?: boolean }
@@ -602,9 +602,9 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       const argv = (v: string | undefined) => (v === undefined ? undefined : parseVerify(v) ?? [])
       try {
         if (a.kind === "project_add") {
-          const r = addProject(ctx.root, config, { path: a.path, ...(a.id ? { id: a.id } : {}), ...(a.class ? { class: a.class } : {}), ...(a.share !== undefined ? { share: a.share } : {}), ...(argv(a.verify)?.length ? { verify: argv(a.verify) as Array<string> } : {}) })
+          const r = addProject(ctx.root, config, { path: a.path, ...(a.id ? { id: a.id } : {}), ...(a.class ? { class: a.class } : {}), ...(a.share !== undefined ? { share: a.share } : {}), ...(argv(a.verify)?.length ? { verify: argv(a.verify) as Array<string> } : {}), ...(a.create ? { create: true } : {}) })
           ctx.saveConfig(r.config, `project add ${r.project.id}`)
-          return { ok: true, id: r.project.id }
+          return { ok: true, id: r.project.id, ...(r.created ? { created: r.created } : {}) }
         }
         if (a.kind === "project_set") {
           ctx.saveConfig(setProject(config, a.id, { ...(a.share !== undefined ? { share: a.share } : {}), ...(a.class ? { class: a.class } : {}), ...(a.verify !== undefined ? { verify: argv(a.verify) as Array<string> } : {}), ...(a.kill_criteria !== undefined ? { kill_criteria: a.kill_criteria } : {}), ...(a.min_tier !== undefined ? { min_tier: a.min_tier } : {}) }), `project set ${a.id}`)

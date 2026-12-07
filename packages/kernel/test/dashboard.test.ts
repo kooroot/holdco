@@ -210,6 +210,13 @@ describe("dashboard", () => {
     mkdirSync(second); git(second, "init", "-q")
     const added = await act({ kind: "project_add", path: "../second", class: "experiment", verify: "bun test" })
     expect(added.body.id).toBe("second")
+    // a project that does not exist yet: made, initialised and registered in one action; without `create` it is refused and nothing is made
+    expect((await act({ kind: "project_add", path: "../brand-new" })).status).toBe(400)
+    expect(existsSync(NodePath.join(base, "brand-new"))).toBe(false)
+    const made = await act({ kind: "project_add", path: "../brand-new", create: true, share: 0 })
+    expect(made.body).toMatchObject({ ok: true, id: "brand-new" }); expect(String(made.body.created)).toContain("as a new git repository")
+    expect(spawnSync("git", ["rev-list", "--count", "HEAD"], { cwd: NodePath.join(base, "brand-new"), encoding: "utf8" }).stdout.trim()).toBe("1")
+    expect((await act({ kind: "project_remove", id: "brand-new" })).body.ok).toBe(true)
     let rows = (await call("/api/state")).body.projects as Array<Record<string, unknown>>
     expect(rows.map((p) => [p["id"], p["class"], p["share"], p["verify"]])).toEqual([["app", "core", 1, null], ["second", "experiment", 0, ["bun", "test"]]])
     expect(rows[0]).toMatchObject({ exists: true, spent_month: 0.42 }); expect(Number(rows[0]?.["open"])).toBeGreaterThan(0)

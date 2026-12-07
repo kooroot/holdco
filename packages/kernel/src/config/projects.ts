@@ -2,9 +2,10 @@
  * Projects (D70): the company works on several repositories at once; the Operator registers, re-weights
  * and removes them at any time — from `holdco project …` or the dashboard's Settings — and both go
  * through these functions so the rules are the same: ids are unique slugs, every path is a git
- * repository, shares sum to at most 1, and a project with open tickets is not removed by accident.
+ * repository (made on request when it is not one yet), shares sum to at most 1, and a project with open tickets is not removed by accident.
  */
-import { existsSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
 import { CompanyConfig } from "./company.ts"
@@ -54,12 +55,58 @@ export interface AddProject {
   readonly share?: number
   readonly verify?: ReadonlyArray<string>
   readonly kill_criteria?: string
+  /** When the path is not a git repository yet, make it one (creating the directory if it is missing) instead of refusing. */
+  readonly create?: boolean
 }
 
-export const addProject = (root: string, config: CompanyConfig, a: AddProject): { config: CompanyConfig; project: Project } => {
-  const abs = NodePath.resolve(root, a.path)
-  if (!existsSync(NodePath.join(abs, ".git"))) throw new ProjectError(`${abs} is not a git repository`)
-  ensureFirstCommit(abs) // an empty repository is a fine project; it just needs a commit to branch from
+/** `~` and `~/…` as the Operator types them; a path is otherwise absolute or relative to the company root. */
+const resolvePath = (root: string, path: string): string => {
+  const home = process.env["HOME"]
+  return NodePath.resolve(root, home && (path === "~" || path.startsWith("~/")) ? NodePath.join(home, path.slice(1)) : path)
+}
+
+/** The repository a path lies inside, if any: asked of the nearest directory that exists. */
+const enclosingRepo = (abs: string): string | undefined => {
+  let dir = abs
+  while (!existsSync(dir) && NodePath.dirname(dir) !== dir) dir = NodePath.dirname(dir)
+  const r = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: dir, encoding: "utf8" })
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined
+}
+
+/**
+ * Make `abs` a git repository for a new project: the directory is created when it is missing (with a README, so
+ * the first commit has something in it, and that commit is made here), and `git init` is run where there is none.
+ * Files already in the directory stay as they are; `ensureFirstCommit` commits them. Refused where it would surprise: a path that is a file, the
+ * home directory or the filesystem root, and a path inside another repository (a nested repository is never what
+ * was meant — the company directory is one). Returns what was done, in the Operator's words.
+ */
+const createRepository = (abs: string): string => {
+  if (existsSync(abs) && !statSync(abs).isDirectory()) throw new ProjectError(`${abs} is a file, not a directory`)
+  if (abs === NodePath.parse(abs).root || abs === process.env["HOME"]) throw new ProjectError(`${abs} cannot be turned into a project repository`)
+  const outer = enclosingRepo(abs)
+  if (outer !== undefined) throw new ProjectError(`${abs} is inside the repository ${outer}; a project is its own repository, outside any other`)
+  const made = !existsSync(abs)
+  if (made) mkdirSync(abs, { recursive: true })
+  try {
+    const empty = readdirSync(abs).length === 0
+    if (empty) writeFileSync(NodePath.join(abs, "README.md"), `# ${NodePath.basename(abs)}\n\nStarted by Holdco.\n`)
+    const git = (args: ReadonlyArray<string>) => spawnSync("git", ["-c", "user.name=holdco", "-c", "user.email=holdco@localhost", "-c", "commit.gpgsign=false", ...args], { cwd: abs, encoding: "utf8" })
+    const r = git(["init", "-q"])
+    if (r.status !== 0) throw new ProjectError(`git init failed in ${abs}: ${(r.stderr || r.stdout || "is git installed?").trim()}`)
+    // a new project's first commit says what it is; a folder that already held work is committed by ensureFirstCommit, which says that instead
+    if (empty && (git(["add", "README.md"]).status !== 0 || git(["commit", "-q", "-m", "holdco: new project"]).status !== 0)) throw new ProjectError(`${abs} was initialised but its first commit could not be made`)
+  } catch (e) {
+    if (made) rmSync(abs, { recursive: true, force: true }) // nothing is left behind by a creation that did not finish
+    throw e
+  }
+  return made ? `created ${abs} as a new git repository` : `made ${abs} a git repository (git init; the files in it are in the first commit)`
+}
+
+export const addProject = (root: string, config: CompanyConfig, a: AddProject): { config: CompanyConfig; project: Project; created?: string } => {
+  const abs = resolvePath(root, a.path)
+  const isRepo = existsSync(NodePath.join(abs, ".git"))
+  if (!isRepo && !a.create) throw new ProjectError(`${abs} is not a git repository (to make it one: holdco project add <path> --create, or "create it" in the dashboard)`)
+  // every rule is checked before anything is written to disk: a registration that is refused leaves no new directory behind
   const id = a.id ?? projectIdFor(abs)
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(id)) throw new ProjectError(`project id '${id}': a lowercase letter, then letters, digits and dashes, at most 32 (pass --id)`)
   if (config.projects.some((p) => p.id === id)) throw new ProjectError(`project '${id}' is already registered (holdco project set ${id} … to change it)`)
@@ -73,7 +120,9 @@ export const addProject = (root: string, config: CompanyConfig, a: AddProject): 
     ...(cls === "experiment" ? { kill_criteria: a.kill_criteria ?? "no progress in 4 weeks" } : a.kill_criteria ? { kill_criteria: a.kill_criteria } : {}),
   }
   const next = validated(config, [...config.projects, project])
-  return { config: next, project }
+  const created = isRepo ? undefined : createRepository(abs)
+  ensureFirstCommit(abs) // an empty repository is a fine project; it just needs a commit to branch from
+  return { config: next, project, ...(created ? { created } : {}) }
 }
 
 export interface ProjectPatch {

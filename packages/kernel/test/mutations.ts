@@ -40,6 +40,8 @@ const SUPERVISOR = "packages/kernel/src/supervisor/supervisor.ts"
 const TOOLS = "packages/kernel/src/supervisor/tools.ts"
 const WORKTREES = "packages/kernel/src/supervisor/worktrees.ts"
 const ORG = "packages/kernel/src/supervisor/org.ts"
+const PROJECTS = "packages/kernel/src/config/projects.ts"
+const PROJECTS_TEST = "packages/kernel/test/projects.test.ts"
 const SUPERVISOR_TEST = "packages/kernel/test/supervisor.test.ts"
 const SCAFFOLD_TEST = "packages/kernel/test/scaffold.test.ts"
 
@@ -134,6 +136,16 @@ export const MUTATIONS: ReadonlyArray<Mutation> = [
     name: "sandbox: the command shares the host's process namespace", decision: "D96", file: "packages/kernel/src/supervisor/sandbox.ts",
     find: '"bwrap", "--unshare-pid", "--ro-bind"', replace: '"bwrap", "--ro-bind"',
     test: "packages/kernel/test/sandbox.test.ts", match: "bubblewrap: read-only root and a private /tmp first",
+  },
+  {
+    name: "project create: a repository is made inside another repository", decision: "D70", file: PROJECTS,
+    find: "if (outer !== undefined) throw new ProjectError(", replace: "if (false) throw new ProjectError(",
+    test: PROJECTS_TEST, match: "refused where it would surprise",
+  },
+  {
+    name: "project create: a missing path is registered without being made", decision: "D70", file: PROJECTS,
+    find: "  const created = isRepo ? undefined : createRepository(abs)\n", replace: "",
+    test: PROJECTS_TEST, match: "a missing path: the directory, a README, git init",
   },
 ]
 

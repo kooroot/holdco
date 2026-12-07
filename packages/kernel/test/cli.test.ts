@@ -121,6 +121,14 @@ describe("operator commands", () => {
     expect(r.status).toBe(0)
     expect(readFileSync(NodePath.join(co, "company.yaml"), "utf8")).toContain("id: other")
     expect(holdco("config", "check", "company.yaml").status).toBe(0)
+    // a project that does not exist yet: refused with the way to make it, then made with --create
+    const fresh = NodePath.join(base, "fresh-idea")
+    const refused = holdco("project", "add", fresh, "--share", "0")
+    expect(refused.status).not.toBe(0); expect(refused.stderr).toContain("--create"); expect(existsSync(fresh)).toBe(false)
+    const made = holdco("project", "add", fresh, "--create", "--share", "0")
+    expect(made.status).toBe(0); expect(made.stdout).toContain(`created ${fresh} as a new git repository`)
+    expect(existsSync(NodePath.join(fresh, ".git"))).toBe(true)
+    expect(holdco("project", "remove", "fresh-idea").status).toBe(0)
     // D70: list, re-weight, remove — percent or ratio, refusals in plain words
     expect(holdco("project", "list").stdout).toMatch(/other\s+experiment\s+0%/)
     expect(holdco("project", "set", "other", "--share", "30%").stderr).toContain("sum") // 100% + 30%

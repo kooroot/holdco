@@ -15,7 +15,7 @@ const CLASS_LABEL: Record<Cls, string> = { core: "Core", experiment: "Experiment
 /** D70: the projects the company works on and the Operator's allocation — editable any time, each save committed. */
 const Projects = ({ S, act }: { S: Snapshot; act: ReturnType<typeof useAct> }) => {
   const [shares, setShares] = useState<Record<string, string> | null>(null)
-  const [add, setAdd] = useState<{ path: string; cls: Cls; verify: string } | null>(null)
+  const [add, setAdd] = useState<{ path: string; cls: Cls; verify: string; create: boolean } | null>(null)
   useEffect(() => { if (shares === null || Object.keys(shares).join() !== S.projects.map((p) => p.id).join()) setShares(Object.fromEntries(S.projects.map((p) => [p.id, String(Math.round(p.share * 100))]))) }, [S.projects, shares])
   if (shares === null) return null
   const pct = (id: string) => Number(shares[id] ?? 0)
@@ -52,13 +52,19 @@ const Projects = ({ S, act }: { S: Snapshot; act: ReturnType<typeof useAct> }) =
       <div {...ui.row()}>
         <span {...(bad ? overAllocated() : cn(ui.small(), ui.muted()))}>{t("Allocated: {n}% of 100", { n: total })}{total < 100 && !bad ? ` · ${t("{n}% unallocated", { n: 100 - total })}` : ""}</span>
         <Button tone="primary" disabled={!dirty || bad} onClick={() => void act({ kind: "project_shares", shares: Object.fromEntries(S.projects.map((p) => [p.id, pct(p.id) / 100])) }, t("Allocation saved and committed"))}>{t("Save allocation")}</Button>
-        <span style={{ marginLeft: "auto" }}><Button sm onClick={() => setAdd(add ? null : { path: "", cls: "core", verify: "" })}>{add ? t("Cancel") : t("Add a project")}</Button></span>
+        <span style={{ marginLeft: "auto" }}><Button sm onClick={() => setAdd(add ? null : { path: "", cls: "core", verify: "", create: false })}>{add ? t("Cancel") : t("Add a project")}</Button></span>
       </div>
-      {add ? <div {...ui.grid2()} style={{ alignItems: "end" }}>
-        <div {...ui.field()}><label {...ui.label()}>{t("Path to a git repository")}<span {...ui.muted()}> · {t("absolute, or relative to the company directory")}</span></label><input {...ui.input()} autoFocus value={add.path} placeholder="../my-repo" onChange={(e) => setAdd({ ...add, path: e.target.value })} /></div>
-        <div {...ui.field()}><label {...ui.label()}>{t("Class")}</label><select {...cn(ui.input(), ui.select())} value={add.cls} onChange={(e) => setAdd({ ...add, cls: e.target.value as Cls })}>{CLASSES.map((c) => <option key={c} value={c}>{t(CLASS_LABEL[c])}</option>)}</select></div>
-        <div {...ui.field()}><label {...ui.label()}>{t("Verify command")}<span {...ui.muted()}> · {t("optional")}</span></label><input {...ui.input()} value={add.verify} placeholder="bun test" onChange={(e) => setAdd({ ...add, verify: e.target.value })} /></div>
-        <div {...ui.row()}><Button tone="primary" disabled={!add.path.trim()} onClick={() => void act({ kind: "project_add", path: add.path.trim(), class: add.cls, verify: add.verify }, (r) => t("{id} registered — set its share above", { id: String(r["id"]) })).then((r) => { if (r) setAdd(null) })}>{t("Register")}</Button></div>
+      {add ? <div {...ui.stack()}>
+        <div {...ui.grid2()} style={{ alignItems: "end" }}>
+          <div {...ui.field()}><label {...ui.label()}>{t(add.create ? "Path of the new project" : "Path to a git repository")}<span {...ui.muted()}> · {t("absolute, ~/…, or relative to the company directory")}</span></label><input {...ui.input()} autoFocus value={add.path} placeholder={add.create ? "../my-new-project" : "../my-repo"} onChange={(e) => setAdd({ ...add, path: e.target.value })} /></div>
+          <div {...ui.field()}><label {...ui.label()}>{t("Class")}</label><select {...cn(ui.input(), ui.select())} value={add.cls} onChange={(e) => setAdd({ ...add, cls: e.target.value as Cls })}>{CLASSES.map((c) => <option key={c} value={c}>{t(CLASS_LABEL[c])}</option>)}</select></div>
+          <div {...ui.field()}><label {...ui.label()}>{t("Verify command")}<span {...ui.muted()}> · {t("optional")}</span></label><input {...ui.input()} value={add.verify} placeholder="bun test" onChange={(e) => setAdd({ ...add, verify: e.target.value })} /></div>
+        </div>
+        <div {...ui.row()}>
+          <label {...ui.row()} style={{ gap: 6, cursor: "pointer" }}><input type="checkbox" checked={add.create} onChange={(e) => setAdd({ ...add, create: e.target.checked })} />{t("Create it: make the folder if it is missing and run git init")}</label>
+          {add.create ? <span {...cn(ui.small(), ui.muted())}>{t("Files already in the folder go into the first commit. Refused inside another repository.")}</span> : null}
+        </div>
+        <div {...ui.row()}><Button tone="primary" disabled={!add.path.trim()} onClick={() => void act({ kind: "project_add", path: add.path.trim(), class: add.cls, verify: add.verify, ...(add.create ? { create: true } : {}) }, (r) => t(r["created"] ? "{id} created and registered — set its share above" : "{id} registered — set its share above", { id: String(r["id"]) })).then((r) => { if (r) setAdd(null) })}>{t(add.create ? "Create and register" : "Register")}</Button></div>
       </div> : null}
     </div></Card>
   )

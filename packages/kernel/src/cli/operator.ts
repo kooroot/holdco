@@ -557,7 +557,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
     case "project": {
       // D70: list | add <path> [--id --class --share --verify "cmd"] | set <id> [--share --class --verify "cmd"|none --kill …] | remove <id> [--force] | verify <id> [cmd…]
       const config = loadConfig(dir)
-      const usage = "usage: holdco project list | add <path> [--id x] [--class core|experiment|maintenance|brand] [--share 0.3] [--verify \"bun test\"] | set <id> [--share 0.3] [--class …] [--verify \"cmd\"|none] [--kill \"…\"] [--min-tier T0..T3|none] [--merge local|github] | remove <id> [--force] | verify <id> [command…] | check <id> <name> [command…] | checker <id> [glob…]"
+      const usage = "usage: holdco project list | add <path> [--create] [--id x] [--class core|experiment|maintenance|brand] [--share 0.3] [--verify \"bun test\"] | set <id> [--share 0.3] [--class …] [--verify \"cmd\"|none] [--kill \"…\"] [--min-tier T0..T3|none] [--merge local|github] | remove <id> [--force] | verify <id> [command…] | check <id> <name> [command…] | checker <id> [glob…]"
       const pct = (x: number) => `${Math.round(x * 100)}%`
       const shareArg = (v: string | undefined): number | undefined => {
         if (v === undefined) return undefined
@@ -627,8 +627,9 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         if (sub === "add") {
           const path = args.positional[2] ?? (() => { throw new OperatorError("path is required") })()
           const verify = args.flag("verify")
-          const r = addProject(dir, config, { path, ...(args.flag("id") ? { id: args.flag("id") as string } : {}), ...(classArg(args.flag("class")) ? { class: classArg(args.flag("class")) as ProjectClass } : {}), ...(shareArg(args.flag("share")) !== undefined ? { share: shareArg(args.flag("share")) as number } : {}), ...(parseVerify(verify ?? "") ? { verify: parseVerify(verify ?? "") as Array<string> } : {}), ...(args.flag("kill") ? { kill_criteria: args.flag("kill") as string } : {}) })
+          const r = addProject(dir, config, { path, ...(args.flag("id") ? { id: args.flag("id") as string } : {}), ...(classArg(args.flag("class")) ? { class: classArg(args.flag("class")) as ProjectClass } : {}), ...(shareArg(args.flag("share")) !== undefined ? { share: shareArg(args.flag("share")) as number } : {}), ...(parseVerify(verify ?? "") ? { verify: parseVerify(verify ?? "") as Array<string> } : {}), ...(args.flag("kill") ? { kill_criteria: args.flag("kill") as string } : {}), ...(args.has("create") ? { create: true } : {}) })
           saveConfig(dir, r.config, `project add ${r.project.id}`)
+          if (r.created) console.log(r.created)
           console.log(`project ${r.project.id} registered at ${r.project.path} (${r.project.class}, ${pct(r.project.share)} of effort${r.project.verify ? `, verify: ${renderVerify(r.project.verify)}` : ""})`)
           return true
         }

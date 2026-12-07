@@ -181,7 +181,7 @@ export const Action = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("ticket_edit"), milestone: Schema.optionalKey(NullNum), id: Str, title: Schema.optionalKey(Str), goal: Schema.optionalKey(Str), why: Schema.optionalKey(Str), criteria: Schema.optionalKey(Schema.Array(Str)), priority: Schema.optionalKey(Num), action: Schema.optionalKey(NullStr), project: Schema.optionalKey(NullStr), department: Schema.optionalKey(Str) }),
   Schema.Struct({ kind: Schema.Literal("comment"), id: Str, body: Str }),
   Schema.Struct({ kind: Schema.Literal("role_set"), role: Str, assignment: Str }),
-  Schema.Struct({ kind: Schema.Literal("project_add"), path: Str, id: Schema.optionalKey(Str), class: Schema.optionalKey(ProjectClass), share: Schema.optionalKey(Num), verify: Schema.optionalKey(Str) }),
+  Schema.Struct({ kind: Schema.Literal("project_add"), path: Str, id: Schema.optionalKey(Str), class: Schema.optionalKey(ProjectClass), share: Schema.optionalKey(Num), verify: Schema.optionalKey(Str), create: Schema.optionalKey(Bool) }),
   Schema.Struct({ kind: Schema.Literal("project_set"), id: Str, share: Schema.optionalKey(Num), class: Schema.optionalKey(ProjectClass), verify: Schema.optionalKey(Str), kill_criteria: Schema.optionalKey(NullStr), min_tier: Schema.optionalKey(Schema.NullOr(Tier)) }),
   Schema.Struct({ kind: Schema.Literal("project_shares"), shares: Schema.Record(Str, Num) }),
   Schema.Struct({ kind: Schema.Literal("project_remove"), id: Str, force: Schema.optionalKey(Bool) }),

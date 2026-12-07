@@ -64,11 +64,12 @@ Order work with `--needs` (the ticket starts when those are done) and group it w
 
 Or write objectives into `governance/strategy.md` and let the CEO open tickets. A ticket's life: `triaged → in_progress (senior, 0..N juniors in their own worktrees) → ready_for_verification → verified → executed` or `awaiting_approval → your inbox`. Merges into your repository happen only after an independent Verification verdict and, until an action graduates, after approval (COO for T2, you for T3; without a COO every T2 comes to you).
 
-**Several projects, one company.** A company works on as many repositories as you register; one subscription login is one rate limit, so one company that allocates beats several that compete. Each project carries a class (core is dispatched first; experiments have kill criteria), a share of effort, its own verify command and locks. The CEO sees share against actual spend every cycle and opens the next ticket where a project is under its share. Change any of it whenever your priorities do — Settings → Projects in the dashboard (add a path, re-weight, change class or verify, remove) or:
+**Several projects, one company.** A company works on as many repositories as you register; one subscription login is one rate limit, so one company that allocates beats several that compete. Each project carries a class (core is dispatched first; experiments have kill criteria), a share of effort, its own verify command and locks. The CEO sees share against actual spend every cycle and opens the next ticket where a project is under its share. Change any of it whenever your priorities do — Settings → Projects in the dashboard (add a path, re-weight, change class or verify, remove) or the commands below. A project is a git repository of its own; it needs no remote. For one that does not exist yet, tick "Create it" in the dashboard's add form (or pass `--create`): the folder is made if it is missing, `git init` is run, and the first commit is made — with the files already in the folder, except secrets and build output. A path inside another repository is refused:
 
 ```bash
 bunx holdco project list                                  # class, share, spend this month, open tickets
 bunx holdco project add ../other-repo --class experiment --share 20% --verify "bun test"
+bunx holdco project add ../new-idea --create               # not a repository yet: makes the folder if missing, git init, first commit
 bunx holdco project set gap-trade --share 0.4 --class core
 bunx holdco project remove old-repo                       # refused while it has open tickets; --force declines them
 bunx holdco project check gap-trade e2e bun run e2e       # a named check a ticket can be required to pass (no command removes it)
@@ -163,11 +164,12 @@ bunx holdco init              # 대화형: 답한 대로 회사가 만들어짐 
 
 `holdco ticket new --title … --criteria "a; b" --action code.merge.app`로 직접 열거나(`--needs`로 선행 티켓을, `--parent`로 상위 티켓을 지정; 나중에는 `holdco ticket link <id>`), `governance/strategy.md`에 목표를 적고 CEO가 열게 둡니다. 티켓은 `triaged → in_progress(시니어 + 주니어 0~N명, 각자 워크트리) → ready_for_verification → verified → 실행` 또는 `awaiting_approval → 인박스`로 흐릅니다. 내 레포로의 머지는 독립된 검증 판정 뒤에만, 그리고 행동이 승격되기 전까지는 승인(T2는 COO, T3는 운영자, COO가 없으면 T2도 운영자) 뒤에만 일어납니다.
 
-**프로젝트 여러 개, 회사 하나.** 회사는 등록한 만큼의 저장소에서 일합니다. 구독 로그인 하나가 레이트 리밋 하나이므로, 배분하는 회사 하나가 경쟁하는 회사 여럿보다 낫습니다. 프로젝트마다 구분(core가 먼저 배정되고 experiment는 중단 기준을 가짐), 노력 배분, 자체 검증 명령과 잠금이 있습니다. CEO는 매 사이클 배분 대비 실제 지출을 보고 배분에 못 미치는 프로젝트의 다음 티켓부터 엽니다. 우선순위가 바뀌면 언제든 바꾸세요 — 대시보드 설정 → 프로젝트(경로 추가, 재배분, 구분·검증 변경, 제거) 또는:
+**프로젝트 여러 개, 회사 하나.** 회사는 등록한 만큼의 저장소에서 일합니다. 구독 로그인 하나가 레이트 리밋 하나이므로, 배분하는 회사 하나가 경쟁하는 회사 여럿보다 낫습니다. 프로젝트마다 구분(core가 먼저 배정되고 experiment는 중단 기준을 가짐), 노력 배분, 자체 검증 명령과 잠금이 있습니다. CEO는 매 사이클 배분 대비 실제 지출을 보고 배분에 못 미치는 프로젝트의 다음 티켓부터 엽니다. 우선순위가 바뀌면 언제든 바꾸세요 — 대시보드 설정 → 프로젝트(경로 추가, 재배분, 구분·검증 변경, 제거) 또는 아래 명령. 프로젝트는 독립된 git 저장소이며 원격은 없어도 됩니다. 아직 없는 프로젝트는 대시보드 추가 폼에서 "새로 만들기"를 체크하거나 `--create`를 주면 됩니다: 폴더가 없으면 만들고, `git init`을 실행하고, 첫 커밋을 만듭니다 — 폴더에 이미 있던 파일을 담되 시크릿과 빌드 산출물은 제외합니다. 다른 저장소 안쪽 경로는 거부됩니다:
 
 ```bash
 bunx holdco project list                                  # 구분, 배분, 이번 달 지출, 열린 티켓
 bunx holdco project add ../other-repo --class experiment --share 20% --verify "bun test"
+bunx holdco project add ../new-idea --create               # 아직 저장소가 아닐 때: 폴더가 없으면 만들고, git init, 첫 커밋
 bunx holdco project set gap-trade --share 0.4 --class core
 bunx holdco project remove old-repo                       # 열린 티켓이 있으면 거부; --force는 전부 거절 처리
 bunx holdco project check gap-trade e2e bun run e2e       # 티켓이 통과하도록 요구할 수 있는 이름 붙은 검사 (명령을 비우면 삭제)
