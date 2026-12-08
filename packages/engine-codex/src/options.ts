@@ -92,6 +92,11 @@ export const codexConfig = (spec: SessionSpec, known?: ReadonlyMap<string, strin
     default_tools_approval_mode: "approve",
   }
 
+  // D99: the kernel's git settings for a session travel as GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n.
+  // `*KEY*` below drops GIT_CONFIG_KEY_n and keeps the count, and git then refuses every command in the session's
+  // shell ("missing config key GIT_CONFIG_KEY_0"). `set` is applied after `exclude`, so the pairs are written back.
+  const gitConfig: Record<string, TomlValue> = Object.fromEntries(Object.entries(spec.env).filter(([k]) => /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k)))
+
   const features: Record<string, TomlValue> = { hooks: true }
   for (const f of DISABLED_FEATURES) if (known === undefined || (known.has(f) && known.get(f) !== "removed")) features[f] = false
   // Domain rules are enforced only through Codex's proxy; without it, enabled network is unfiltered.
@@ -105,7 +110,7 @@ export const codexConfig = (spec: SessionSpec, known?: ReadonlyMap<string, strin
     project_doc_max_bytes: 0,
     permissions: { holdco: { description: `holdco session ${spec.sessionId}`, filesystem, network } },
     // `all`: LANG, TZ, SSL_CERT_FILE, NODE_OPTIONS… reach the session's shell as they reach the kernel's verify run; secrets are already stripped by sessionEnv
-    shell_environment_policy: { inherit: "all", exclude: ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*"] },
+    shell_environment_policy: { inherit: "all", exclude: ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*"], ...(Object.keys(gitConfig).length > 0 ? { set: gitConfig } : {}) },
     mcp_servers: { company },
     // no subagent tools, whichever version of them the model's catalog entry selects (see DISABLED_FEATURES)
     agents: { enabled: false },
@@ -148,6 +153,16 @@ export const strictCompatible = (schema: unknown): boolean => {
   return Object.values(o).every(strictCompatible)
 }
 
+/**
+ * D99: the kernel hands OPENAI_BASE_URL to a session (a gateway, a proxy, a stand-in provider), but the client
+ * (measured on 0.174.0) does not read that variable: it kept calling api.openai.com with the session's key. The
+ * address goes in as the client's own `openai_base_url` setting.
+ */
+export const baseUrlOption = (env: Readonly<Record<string, string | undefined>>): { baseUrl?: string } => {
+  const url = env["OPENAI_BASE_URL"]
+  return url ? { baseUrl: url } : {}
+}
+
 export const toCodexOptions = (spec: SessionSpec, binary: CodexBinary, known?: ReadonlyMap<string, string>): CodexPlan => {
   const home = `${spec.stateDir}/codex-home`
   const caps = spec.role.capabilities
@@ -179,6 +194,7 @@ export const toCodexOptions = (spec: SessionSpec, binary: CodexBinary, known?: R
     codexPathOverride: `${home}/bin/codex`,
     env,
     ...(authKey ? { apiKey: spec.env[authKey] as string } : {}),
+    ...baseUrlOption(spec.env),
   }
   const strict = spec.outputSchema !== undefined && strictCompatible(spec.outputSchema)
   const schemaInPrompt = spec.outputSchema !== undefined && !strict

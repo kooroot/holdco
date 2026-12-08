@@ -157,6 +157,24 @@ describe("subscription login", () => {
     expect(plan.files["config.toml"]?.body).toContain('cli_auth_credentials_store = "file"')
   })
   test("api_key mode writes no auth.json", () => expect(toCodexOptions(spec(), binary).files["auth.json"]).toBeUndefined())
+
+  test("OPENAI_BASE_URL reaches the client as its own setting: it does not read the variable (D99)", () => {
+    expect(toCodexOptions(spec(), binary).codex.baseUrl).toBeUndefined()
+    const p = toCodexOptions(spec({ env: { OPENAI_API_KEY: "sk", PATH: "/usr/bin", OPENAI_BASE_URL: "https://gateway.example/v1" } }), binary)
+    expect(p.codex.baseUrl).toBe("https://gateway.example/v1")
+    expect(p.codex.apiKey).toBe("sk")
+  })
+
+  test("the kernel's git settings survive the shell's secret filter (D99)", () => {
+    // GIT_CONFIG_KEY_0 matches *KEY*: dropped while GIT_CONFIG_COUNT stays, git refuses every command in the session
+    const env = { OPENAI_API_KEY: "sk", PATH: "/usr/bin", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "commit.gpgsign", GIT_CONFIG_VALUE_0: "false" }
+    const c = toCodexOptions(spec({ env }), binary).files["config.toml"]?.body as string
+    expect(c).toContain('exclude = ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*"]')
+    expect(c).toMatch(/\[shell_environment_policy\.set\]\nGIT_CONFIG_KEY_0 = "commit\.gpgsign"\nGIT_CONFIG_VALUE_0 = "false"/)
+    // nothing else is written back: the session's key stays out of its shell
+    expect(c.slice(c.indexOf("[shell_environment_policy.set]"))).not.toContain("OPENAI_API_KEY")
+    expect(toCodexOptions(spec(), binary).files["config.toml"]?.body).not.toContain("shell_environment_policy.set")
+  })
 })
 
 describe("toml", () => {

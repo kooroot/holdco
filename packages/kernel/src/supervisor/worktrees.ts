@@ -49,6 +49,40 @@ export const ensureFirstCommit = (repo: string): string | undefined => {
   return staged ? `first commit made on ${defaultBranch(repo)} with the ${staged} files that were sitting uncommitted` : `first commit made on ${defaultBranch(repo)} (the repository was empty)`
 }
 
+/**
+ * D99: what git itself writes when a session commits in a linked worktree. None of it is inside the worktree: the
+ * index, HEAD and their locks are in the worktree's own git directory, objects in the shared store, and the branch
+ * and its reflog under the branch's namespace (`t/…`, `imp/…`). A client whose sandbox opens only what it is told
+ * (Codex: measured on 0.174.0, every `git add` ended "Read-only file system") needs these named; one that opens the
+ * repository's git directory by itself (Claude Code) already had them.
+ *
+ * `keep` stays read-only inside what was opened: the two pointer files that say where the shared directory is. A
+ * session that could rewrite them would choose the configuration and the hooks of the kernel's next git command in
+ * that worktree. The shared config, the hooks and every other branch namespace are simply not opened.
+ */
+export const gitWriteAccess = (worktree: string): { readonly write: ReadonlyArray<string>; readonly keep: ReadonlyArray<string> } => {
+  const none = { write: [], keep: [] }
+  try {
+    const pointer = /^gitdir: (.+)$/m.exec(readFileSync(NodePath.join(worktree, ".git"), "utf8"))
+    if (!pointer) return none
+    const gitdir = NodePath.resolve(worktree, (pointer[1] as string).trim())
+    const commonFile = NodePath.join(gitdir, "commondir")
+    if (!existsSync(commonFile)) return none
+    const common = NodePath.resolve(gitdir, readFileSync(commonFile, "utf8").trim())
+    const write = [gitdir, NodePath.join(common, "objects")]
+    const head = /^ref: refs\/heads\/([^/\s]+)\//.exec(readFileSync(NodePath.join(gitdir, "HEAD"), "utf8"))
+    if (head) {
+      for (const dir of [NodePath.join(common, "refs", "heads", head[1] as string), NodePath.join(common, "logs", "refs", "heads", head[1] as string)]) {
+        mkdirSync(dir, { recursive: true }) // packed refs leave no directory behind, and a sandbox cannot open a path that is not there
+        write.push(dir)
+      }
+    }
+    return { write, keep: [commonFile, NodePath.join(gitdir, "gitdir")].filter((f) => existsSync(f)) }
+  } catch {
+    return none // `.git` is a directory (not a linked worktree) or unreadable: nothing to add
+  }
+}
+
 /** Create (or reuse) the worktree for a branch; the branch is created from `base` when missing. */
 export const createWorktree = (repo: string, name: string, branch: string, base: string): string => {
   const dir = worktreeDir(repo, name)

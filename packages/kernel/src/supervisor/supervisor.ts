@@ -46,7 +46,7 @@ import { Org, projectInstructions } from "./org.ts"
 import { decideSandbox, type SandboxDecision, wrap as sandboxWrap } from "./sandbox.ts"
 import { renderDigest } from "./digest.ts"
 import { type SessionBinding, ToolServer, type ToolHost } from "./tools.ts"
-import { changedPaths, createDetachedWorktree, createWorktree, defaultBranch, ensureFirstCommit, provisionDependencies, headOf, removeTicketWorktrees, removeWorktree, scrapWorktree, syncWithBase, takeFrom, worktreeDir } from "./worktrees.ts"
+import { changedPaths, createDetachedWorktree, createWorktree, defaultBranch, ensureFirstCommit, gitWriteAccess, provisionDependencies, headOf, removeTicketWorktrees, removeWorktree, scrapWorktree, syncWithBase, takeFrom, worktreeDir } from "./worktrees.ts"
 
 export interface SupervisorOptions {
   readonly companyRoot: string
@@ -2010,8 +2010,11 @@ export class Supervisor {
     const ctx = { companyRoot: this.root, ...(p.projectRoot ? { project: { root: p.projectRoot, locked: p.locked ?? [] } } : {}) }
     const home = this.env["HOME"] ?? "/tmp"
     const denyRead = [...UNREADABLE.map((u) => NodePath.join(this.root, u).replace(/\/$/, "")), ...HOST_DENY_READ.map((h) => h.replace(/^~/, home))]
-    const writable = kind === "ceo" || kind === "coo" || kind === "verification" || kind === "junior_reader" ? [] : [p.cwd]
-    const denyWrite = [this.root, ...(p.projectRoot ? (p.locked ?? []).map((g) => NodePath.join(p.projectRoot as string, g.replace(/\/?\*\*$/, ""))) : [])].filter((d) => d !== p.cwd && !(p.cwd + "/").startsWith(d + "/")) // an ancestor of the worktree would deny every write in it
+    const readOnly = kind === "ceo" || kind === "coo" || kind === "verification" || kind === "junior_reader"
+    // D99: a session that commits also writes the worktree's git directory, which is not under the worktree
+    const git = readOnly ? { write: [], keep: [] } : gitWriteAccess(p.cwd)
+    const writable = readOnly ? [] : [p.cwd, ...git.write]
+    const denyWrite = [this.root, ...(p.projectRoot ? (p.locked ?? []).map((g) => NodePath.join(p.projectRoot as string, g.replace(/\/?\*\*$/, ""))) : []), ...git.keep].filter((d) => d !== p.cwd && !(p.cwd + "/").startsWith(d + "/")) // an ancestor of the worktree would deny every write in it
     const dept = this.config.modules.departments.includes(p.role.department) ? p.role.department : undefined
     const allowedDomains = dept && p.role.capabilities.includes("web") ? ["*"] : []
     const price = assignment.engine === "codex" ? this.config.engines.codex?.prices[assignment.model] : undefined

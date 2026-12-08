@@ -1,0 +1,18 @@
+{
+  "name": "@holdco/sim",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Holdco fault simulation: the real supervisor and the real engine clients against a stand-in model provider that fails by seed",
+  "type": "module",
+  "dependencies": {
+    "@holdco/engine-claude": "workspace:*",
+    "@holdco/engine-codex": "workspace:*",
+    "@holdco/kernel": "workspace:*",
+    "effect": "4.0.6"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kooroot/holdco"
+  }
+}

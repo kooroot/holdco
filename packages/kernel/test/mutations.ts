@@ -226,6 +226,37 @@ export const MUTATIONS: ReadonlyArray<Mutation> = [
     find: "        this.error = undefined\n", replace: "",
     test: "packages/engine-codex/test/codex.test.ts", match: "a reconnect notice is not a failure",
   },
+  // D99: found by running the real clients against a stand-in provider (packages/sim)
+  {
+    name: "git: a session that commits cannot write its worktree's git directory", decision: "D99", file: SUPERVISOR,
+    find: "    const writable = readOnly ? [] : [p.cwd, ...git.write]", replace: "    const writable = readOnly ? [] : [p.cwd]",
+    test: SUPERVISOR_TEST, match: "may write what git writes for its worktree",
+  },
+  {
+    name: "git: a session may rewrite where its worktree's shared git directory is", decision: "D99", file: SUPERVISOR,
+    find: ", ...git.keep].filter(", replace: "].filter(",
+    test: SUPERVISOR_TEST, match: "may write what git writes for its worktree",
+  },
+  {
+    name: "git: the whole ref store is opened, the default branch with it", decision: "D99", file: "packages/kernel/src/supervisor/worktrees.ts",
+    find: 'NodePath.join(common, "refs", "heads", head[1] as string), NodePath.join(common, "logs", "refs", "heads", head[1] as string)', replace: 'NodePath.join(common, "refs"), NodePath.join(common, "logs")',
+    test: SUPERVISOR_TEST, match: "may write what git writes for its worktree",
+  },
+  {
+    name: "codex: the client is not told the provider's address", decision: "D99", file: "packages/engine-codex/src/options.ts",
+    find: "  return url ? { baseUrl: url } : {}", replace: "  return {}",
+    test: "packages/engine-codex/test/codex.test.ts", match: "OPENAI_BASE_URL reaches the client",
+  },
+  {
+    name: "codex: the kernel's git settings are filtered out of the session's shell", decision: "D99", file: "packages/engine-codex/src/options.ts",
+    find: ", ...(Object.keys(gitConfig).length > 0 ? { set: gitConfig } : {}) }", replace: " }",
+    test: "packages/engine-codex/test/codex.test.ts", match: "the kernel's git settings survive",
+  },
+  {
+    name: "fault: a response cut short is charged to the ticket", decision: "D99", file: "packages/kernel/src/engine/fault.ts",
+    find: "|empty or malformed response", replace: "",
+    test: "packages/kernel/test/fault.test.ts", match: "API Error: API returned a",
+  },
 ]
 
 type Outcome = "CAUGHT" | "ESCAPED" | "STALE" | "SKIPPED"

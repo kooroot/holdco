@@ -12,7 +12,7 @@ import type { Engine, EngineCapabilities, EngineQuota, EngineQuotaWindow, Outcom
 import { classifyFault, packageVersion } from "@holdco/kernel/engine"
 import { clientFeatures, type CodexBinary, resolveCodexBinary, SDK_PACKAGE, sdkEntry, useCompany } from "./binary.ts"
 import { hookWasAsked, mockTurn, offeredTools, probeHook } from "./mock.ts"
-import { type CodexPlan, toCodexOptions } from "./options.ts"
+import { baseUrlOption, type CodexPlan, toCodexOptions } from "./options.ts"
 import { CodexRunState, costUsd } from "./outcome.ts"
 
 export const capabilities: EngineCapabilities = {
@@ -273,7 +273,7 @@ const accountIdFromJwt = (idToken: string | undefined): string | undefined => {
 export const translate = async (req: TranslateRequest): Promise<TranslateResult> => {
   const binary = resolveCodexBinary()
   const Codex = await loadCodex()
-  const codex = new Codex({ codexPathOverride: binary.path, env: { ...req.env, PATH: req.env["PATH"] ?? process.env["PATH"] ?? "" } as Record<string, string> })
+  const codex = new Codex({ codexPathOverride: binary.path, env: { ...req.env, PATH: req.env["PATH"] ?? process.env["PATH"] ?? "" } as Record<string, string>, ...baseUrlOption(req.env) })
   const thread = codex.startThread({ model: req.model, sandboxMode: "read-only", workingDirectory: req.cwd, skipGitRepoCheck: true, networkAccessEnabled: false, modelReasoningEffort: "low" })
   const prompt = `Translate each string of this JSON array into ${req.to} for an AI company's human owner. Keep ticket ids (ENG-1), file paths, commands, code, URLs, product and model names and numbers exactly. Plain, terse; keep line breaks. Reply with exactly one JSON array of ${req.texts.length} strings in the same order and nothing else.\n\n${JSON.stringify(req.texts)}`
   const r = await thread.run(prompt, { outputSchema: { type: "array", items: { type: "string" } } })
@@ -287,7 +287,7 @@ export const translate = async (req: TranslateRequest): Promise<TranslateResult>
 export const ask = async (req: AskRequest): Promise<AskResult> => {
   const binary = resolveCodexBinary()
   const Codex = await loadCodex()
-  const codex = new Codex({ codexPathOverride: binary.path, env: { ...req.env, PATH: req.env["PATH"] ?? process.env["PATH"] ?? "" } as Record<string, string> })
+  const codex = new Codex({ codexPathOverride: binary.path, env: { ...req.env, PATH: req.env["PATH"] ?? process.env["PATH"] ?? "" } as Record<string, string>, ...baseUrlOption(req.env) })
   const thread = codex.startThread({ model: req.model, sandboxMode: "read-only", workingDirectory: req.cwd, skipGitRepoCheck: true, networkAccessEnabled: false, ...(req.effort ? { modelReasoningEffort: req.effort as "low" | "medium" | "high" } : {}) })
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), req.timeoutMs)

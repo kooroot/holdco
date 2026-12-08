@@ -31,6 +31,16 @@ describe("the cause an engine's error names", () => {
     ["API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", "outage"],
     ["API Error: Connection error.", "outage"],
     ["Selected model is at capacity. Please try a different model.", "outage"],
+    // D99: what Claude Code 2.1.337 and Codex 0.174.0 said to the stand-in provider's failures (packages/sim)
+    ["Error: Claude Code returned an error result: API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request. Response: content-type json, body is not valid JSON, 166 bytes, request-id absent.", "outage"],
+    ["Error: Claude Code returned an error result: API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.", "outage"],
+    ["Error: Claude Code returned an error result: API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary. Try again in a moment.", "outage"],
+    ["Error: Claude Code returned an error result: API Error: 503 Service temporarily unavailable. This is a server-side issue, usually temporary — try again in a moment.", "outage"],
+    ["Error: Claude Code returned an error result: API Error: Request rejected (429) · This request would exceed your organization's rate limit of 50 requests per minute.", "limit"],
+    ["Error: Claude Code returned an error result: Invalid API key · Fix external API key", "auth"],
+    ["Error: Claude Code returned an error result: Credit balance is too low", "billing"],
+    ["stream disconnected before completion: error sending request", "outage"],
+    ["You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again later.", "limit"],
     // the session's own failures: charged as before
     ["boom", undefined],
     ["Error: junior failed: {\"status\":\"failed\"}", undefined],

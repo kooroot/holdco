@@ -54,6 +54,32 @@ Verified against `@anthropic-ai/claude-agent-sdk` type definitions (0.3.310 at f
 
 **Failed API calls (D98).** A turn whose reply was an API error ends as a result with `subtype: "success"`, `is_error: true`, the error text in `result` and, when there was an HTTP response, `api_error_status` (read from the 0.3.337 CLI the SDK bundles). The adapter reports that as status `error`, not as a finished session. The cause comes from `SDKAssistantMessageError` on the last top-level assistant message, else from the status: `rate_limit` / 429 → `limit`; `billing_error`, `account_on_hold` / 402 → `billing`; `authentication_failed`, `oauth_org_not_allowed`, `verification_required`, `cloud_credential_error` / 401 → `auth`; `overloaded`, `server_error` / 5xx → `outage`. `invalid_request`, `model_not_found`, `max_output_tokens` and `unknown` are the session's own failure. A refused rate-limit window's reset time rides on a `limit` fault. Not exercised against the live API.
 
+**What the simulation measured (D99).** Claude Code 2.1.337 (the CLI in Agent SDK 0.3.337) on Linux, run by the real supervisor against the stand-in provider of `packages/sim`:
+
+| The provider answers | The session's result text | Fault |
+|---|---|---|
+| 429 `rate_limit_error` | `API Error: Request rejected (429) · This request would exceed your organization's rate limit…` | `limit` |
+| 529 `overloaded_error` | `API Error: Repeated 529 Overloaded errors. The API is at capacity…` | `outage` |
+| 503 | `API Error: 503 Service temporarily unavailable. This is a server-side issue…` | `outage` |
+| 401 | `Invalid API key · Fix external API key` | `auth` |
+| 400, credit balance | `Credit balance is too low` | `billing` |
+| the connection is dropped | `API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL…` | `outage` |
+| the body ends halfway | `API Error: API returned an empty or malformed response (HTTP 200) — check for a proxy or gateway intercepting the request…` | `outage` |
+
+The last two carry no error name and no failing status, so the kernel's reading of the message decides; neither wording was known to it, and a response cut short cost the ticket an attempt until D99.
+
+| Observation | Consequence |
+|---|---|
+| the client retries a failing provider ten times with doubling pauses (0.5 s, 1 s, 2 s, 5 s, 8 s, 19 s, 37 s, …), 401 included; after a failed stream it also retries without streaming | a provider outage holds each session for minutes before the kernel learns of it. `CLAUDE_CODE_MAX_RETRIES=3` is honoured (about 4 s); the kernel does not set it, the simulation does unless `--patient` |
+| structured output is a `StructuredOutput` tool; a model that ends without calling it is asked again | the session report always arrives through that tool |
+| company tools are deferred: only their names are listed, and the model must select one through `ToolSearch` before it appears among the tools | one extra model turn before a tool's first use in a session |
+| in the worktree the sandbox shows placeholder entries it protects (`.bashrc`, `.gitconfig`, `.gitmodules`, `.mcp.json`, `.vscode`, `.idea`, `.claude/`, …) | on Linux `git add -A` fails on them; a session must stage the paths it changed |
+| the sandbox itself opens the project's `.git/objects`, `.git/refs/heads`, `.git/logs`, `.git/HEAD` and `packed-refs` to a session in a worktree, and refuses `.git/config`, `.git/hooks` and the worktree's `commondir` / `gitdir` | commits work without the kernel's help; and `git update-ref refs/heads/main HEAD` succeeds from a senior's session — 05-security R10 |
+| two sessions starting a command at the same moment: `bwrap: Can't find source path …/claude-settings-<hash>.json` or `…/.git/config.lock` | that one command fails with exit 1 and nothing ran; running it again works. Seen in 2 of 40 seeds, both with two or three tickets |
+| the supervisor is killed (SIGKILL) while a session is running | in 40 seeds no Claude client was seen asking the provider anything afterwards; a Codex client was, three times (05-security R11) |
+
+Not measured: macOS (Seatbelt), and anything that needs a model.
+
 Confirm on a live session before relying on them (M3):
 
 | Item | Why it matters | Fallback |
@@ -87,6 +113,8 @@ The guard binary takes about 12 ms per tool call (TS + Effect, `process.env` and
 SDK 타입 정의(처음 0.3.310, 지금은 0.3.337을 싣고 그 타입으로 검사. 더 새 버전은 `holdco engines update claude`로 회사에 설치할 수 있으나 Claude probe는 호스트 의존성만 확인함)로 §1의 모든 옵션과 결과 타입을 확인했고, 어댑터는 그 타입으로 타입 검사와 단위 테스트를 거쳤습니다. managed 키 유지 여부(R1), 호스트 샌드박스, 바이너리 훅의 종료 코드 2 차단은 M3 실사용 세션에서 확인합니다.
 
 **실패한 API 호출 (D98).** 응답이 API 오류였던 턴은 `subtype: "success"`, `is_error: true`인 결과로 끝나고 오류 문구는 `result`에, HTTP 응답이 있었다면 `api_error_status`에 담깁니다(SDK에 들어 있는 0.3.337 CLI에서 확인). 어댑터는 이를 완료된 세션이 아니라 `error`로 보고합니다. 원인은 마지막 최상위 assistant 메시지의 `SDKAssistantMessageError`, 없으면 상태 코드로 정합니다: `rate_limit`/429는 한도, `billing_error`·`account_on_hold`/402는 크레딧, `authentication_failed` 등/401은 로그인, `overloaded`·`server_error`/5xx는 장애. `invalid_request`, `model_not_found`, `max_output_tokens`, `unknown`은 세션 자체의 실패입니다. 실제 API를 상대로는 돌려보지 않았습니다.
+
+**시뮬레이션에서 측정한 것 (D99).** Claude Code 2.1.337(Agent SDK 0.3.337에 들어 있는 CLI)을 Linux에서 실제 슈퍼바이저로 돌리고 제공자만 `packages/sim`의 대역으로 바꿨습니다. 표는 위 영문과 같습니다. 429는 `Request rejected (429)`(한도), 529는 `Repeated 529 Overloaded errors`(장애), 503은 `503 Service temporarily unavailable`(장애), 401은 `Invalid API key`(로그인), 크레딧 부족은 `Credit balance is too low`(크레딧), 끊긴 연결은 `Connection dropped (ECONNRESET)`(장애), 중간에 잘린 응답은 `API returned an empty or malformed response (HTTP 200)`(장애)입니다. 마지막 둘은 오류 이름도 실패 상태 코드도 없어서 커널이 문구를 읽어 정하는데, 두 문구 모두 커널이 모르던 것이어서 잘린 응답이 D99 전까지는 티켓의 시도를 하나 썼습니다. 그 밖에: 클라이언트는 실패하는 제공자에 점점 길어지는 간격으로 10번 재시도하므로(401 포함) 장애가 나면 세션마다 몇 분씩 붙잡힌 뒤에야 커널이 알게 됩니다(`CLAUDE_CODE_MAX_RETRIES=3`은 통하며 약 4초. 커널은 설정하지 않고, 시뮬레이션은 `--patient`가 아니면 설정함). 구조화된 결과는 `StructuredOutput` 도구로 오고, 회사 도구는 지연 로딩이라 모델이 `ToolSearch`로 고른 뒤에야 쓸 수 있습니다. 워크트리 안에 샌드박스가 보호용으로 보여 주는 자리표시 항목(`.bashrc`, `.gitconfig`, `.mcp.json` 등) 때문에 Linux에서 `git add -A`가 실패하므로 세션은 바꾼 경로만 스테이징해야 합니다. 샌드박스는 워크트리 세션에 프로젝트의 `.git/objects`, `.git/refs/heads`, `.git/logs`를 스스로 열어 주므로 커밋은 커널의 도움 없이 되지만, 같은 이유로 시니어 세션에서 `git update-ref refs/heads/main HEAD`가 성공합니다(05-security R10). 두 세션이 같은 순간에 명령을 시작하면 `bwrap: Can't find source path …`로 그 명령 하나가 실행되지 않고 실패할 수 있고(시드 40개 중 2개, 둘 다 티켓이 두세 개인 실행), 다시 실행하면 됩니다. 슈퍼바이저를 SIGKILL로 죽인 뒤에도 제공자에 요청을 보낸 Claude 클라이언트는 시드 40개에서 한 번도 없었고, Codex 클라이언트는 세 번 있었습니다(05-security R11). macOS(Seatbelt)와 모델이 필요한 것은 측정하지 않았습니다.
 
 ### 5. 성능
 

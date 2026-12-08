@@ -16,7 +16,7 @@ const RULES: ReadonlyArray<readonly [EngineFault["kind"], RegExp]> = [
   ["billing", /out of credits|credit (?:limit|balance)|insufficient_quota|exceeded your current quota|quota exceeded|billing|payment required|\b402\b|account (?:is )?on hold/i],
   ["auth", /\b401\b|unauthori[sz]ed|authentication|invalid (?:api[ _]key|bearer token|x-api-key)|not logged in|not signed in|\/login|sign in again|log in again|could not be refreshed|token (?:has |is )?expired|oauth/i],
   ["limit", /rate.?limit|\b429\b|too many requests|usage limit|limit reached/i],
-  ["outage", /overloaded|at capacity|high demand|service unavailable|internal server error|bad gateway|gateway time-?out|server_error|api_error|\bstatus:? 5\d\d\b|\b5(?:00|02|03|04|29) (?:internal|bad|service|gateway|\{)|stream disconnected|connection (?:error|reset|refused|closed)|econnreset|econnrefused|enotfound|etimedout|eai_again|fetch failed|network error|error sending request|socket hang up|request timed out/i],
+  ["outage", /overloaded|at capacity|high demand|service unavailable|internal server error|bad gateway|gateway time-?out|server_error|api_error|\bstatus:? 5\d\d\b|\b5(?:00|02|03|04|29) (?:internal|bad|service|gateway|\{)|stream disconnected|empty or malformed response|connection (?:error|reset|refused|closed|dropped)|econnreset|econnrefused|enotfound|etimedout|eai_again|fetch failed|network error|error sending request|socket hang up|request timed out/i],
 ]
 
 const clip = (text: string): string => {

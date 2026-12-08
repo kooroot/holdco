@@ -118,8 +118,23 @@ describe("a ticket end to end", () => {
     const senior = engine.runs.find((r) => r.role.kind === "senior")!
     expect(junior.cwd).not.toBe(senior.cwd)
     expect(junior.cwd).toContain(`t-${id}-b1`)
-    expect(junior.sandbox.writableRoots).toEqual([junior.cwd])
+    expect(junior.sandbox.writableRoots[0]).toBe(junior.cwd)
     expect(store.session(junior.sessionId)?.parent_session).toBe(senior.sessionId)
+  })
+  test("a session that commits may write what git writes for its worktree, and nothing else of the repository's git directory (D99)", () => {
+    const git = NodePath.join(c.app, ".git")
+    for (const kind of ["senior", "junior_worker"] as const) {
+      const s = engine.runs.find((r) => r.role.kind === kind)!
+      const name = NodePath.basename(s.cwd)
+      // the index and HEAD of this worktree, the object store, and the branch namespace with its reflog
+      expect([...s.sandbox.writableRoots].sort()).toEqual([s.cwd, NodePath.join(git, "worktrees", name), NodePath.join(git, "objects"), NodePath.join(git, "refs", "heads", "t"), NodePath.join(git, "logs", "refs", "heads", "t")].sort())
+      // not the shared config, the hooks or the default branch
+      for (const closed of [git, NodePath.join(git, "config"), NodePath.join(git, "hooks"), NodePath.join(git, "refs"), NodePath.join(git, "refs", "heads")]) expect(s.sandbox.writableRoots).not.toContain(closed)
+      // the files that say where the shared directory is cannot be rewritten: they would choose the config of the kernel's next git command there
+      expect(s.sandbox.denyWrite).toEqual(expect.arrayContaining([NodePath.join(git, "worktrees", name, "commondir"), NodePath.join(git, "worktrees", name, "gitdir")]))
+    }
+    // a session that only reads gets none of it
+    expect(engine.runs.find((r) => r.role.kind === "verification")!.sandbox.writableRoots).toEqual([])
   })
   test("sessions were built from the release tag with the two-repository guard and no secrets beyond the engine key", () => {
     const senior = engine.runs.find((r) => r.role.kind === "senior")!

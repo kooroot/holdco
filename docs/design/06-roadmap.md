@@ -34,7 +34,10 @@ M5 needs a real project. The Operator's current main project is the natural cand
 | State machine | ticket transitions, leases | property-based tests with generated sequences |
 | Supervisor | dispatch, recovery, budget, interrupts, schedules | simulation: `TestClock` + in-memory SQLite + scripted fake `Sessions`; one simulated week per run |
 | Enforcement | hook binary, sandbox, managed settings | binary matrix (exists); M3 live checks that blocked writes really fail |
+| Real clients, stand-in provider | the supervisor with the real Claude Code and Codex clients, their sandboxes, the hook and the company tool server; provider faults, supervisor kills and restarts by seed | `bun run sim --seeds 1..20` (D99); plans that found a defect replay with `bun run sim:pinned`. Opt-in: needs the built hook (`bun run build:hook`), the clients and a sandbox; a seed takes 5 to 40 s |
 | End to end | one ticket through a real session | gated behind an env flag; real API key; `maxBudgetUsd: 1` |
+
+`bun run sim` (D99) is the level between the scripted supervisor tests and a live run. What is real: the Supervisor process, the store, git, both engine clients, their sandboxes, the guard hook, the company MCP server, kills and restarts. What is not: the provider (a local server that answers from a script and fails on the plan's schedule) and the clock's speed (wall clock plus an offset moved forward a minute per tick). `--seed N` runs one plan and prints its trace; `--seeds A..B` runs a range and prints one line each; `--plan` prints the plan without running it; `--layout claude|codex|mixed` fixes the engines; `--keep` leaves the scratch company (under `~/.cache/holdco-sim`) for inspection; `--patient` leaves the Claude client its ten retries. A failing seed prints its plan as JSON: paste it into `packages/sim/src/pinned.ts` with one line on what it found. The same plan can pass on another run, since the order real processes interleave in is not fixed by the seed; run it a few times before calling a defect gone.
 
 ### Risks
 
@@ -77,6 +80,8 @@ M5에는 실제 프로젝트가 필요합니다. 지금의 주력 프로젝트�
 `bun run mutations`는 변이 표(D95)를 실행합니다: 각 행이 장치 하나를 없애고, 그때 실패해야 하는 테스트를 지목합니다. 행이 다루는 경로를 바꾸기 전에 깨끗한 트리에서 실행하고, 새 불변식마다 행을 추가합니다.
 
 순수 정책(가드, 인터럽트, 실효 등급, 구성 규칙)은 단위 테스트, 계약(지시서, 반환서, 판정, 세션 보고서, 설정)은 문서화된 허용·반려 케이스 테스트, 상태 머신은 속성 기반 테스트, 슈퍼바이저는 `TestClock` + 메모리 SQLite + 가짜 `Sessions`로 일주일 시뮬레이션, 집행 장치는 바이너리 매트릭스와 M3의 실제 차단 확인, 종단 간은 환경 플래그 뒤에서 실제 API 키와 1달러 상한으로 돌립니다.
+
+`bun run sim`(D99)은 대본 엔진을 쓰는 슈퍼바이저 테스트와 실제 실행 사이의 단계입니다. 실제인 것: Supervisor 프로세스, 저장소, git, 두 엔진 클라이언트와 그 샌드박스, 가드 훅, 회사 MCP 서버, 강제 종료와 재시작. 실제가 아닌 것: 제공자(대본대로 답하고 계획에 정해진 때에 실패하는 로컬 서버)와 시계의 속도(실제 시계에 오프셋을 더해 틱마다 1분씩 앞으로 옮김). `--seed N`은 계획 하나를 돌려 기록을 출력하고, `--seeds A..B`는 범위를 돌려 시드마다 한 줄씩 출력하고, `--plan`은 돌리지 않고 계획만 보여 주고, `--layout claude|codex|mixed`는 엔진 배치를 고정하고, `--keep`은 임시 회사(`~/.cache/holdco-sim` 아래)를 남겨 두고, `--patient`는 Claude 클라이언트의 재시도 10회를 그대로 둡니다. 실패한 시드는 계획을 JSON으로 출력하므로, 무엇을 찾았는지 한 줄과 함께 `packages/sim/src/pinned.ts`에 붙여 넣으면 `bun run sim:pinned`가 다시 돌립니다. 먼저 `bun run build:hook`으로 훅을 빌드해야 하고, 클라이언트와 샌드박스가 필요하며 시드 하나에 5~40초가 걸려서 `bun run check`에는 들어가지 않습니다. 같은 계획이 다음 실행에서는 통과할 수 있습니다: 실제 프로세스들이 겹치는 순서는 시드로 정해지지 않으므로, 결함이 사라졌다고 하기 전에 몇 번 돌려 봅니다.
 
 ### 위험
 

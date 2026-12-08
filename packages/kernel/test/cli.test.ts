@@ -1,7 +1,7 @@
 /** The Operator's path through the CLI, on a company created the way create-holdco creates it. */
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
 
@@ -208,10 +208,18 @@ describe("operator commands", () => {
     expect(w.stderr).toContain("no candidate")
   })
   test("smoke refuses to spend when doctor fails", () => {
-    const r = holdco("smoke", "--cap", "0.5")
-    expect(r.status).toBe(1)
-    expect(r.stderr).toMatch(/doctor failed|smoke test/)
-    expect(holdco("ticket", "list").stdout).not.toContain("Smoke test")
+    // Doctor is made to fail. Left to the host it passes wherever a sandbox and a login exist, and smoke then
+    // starts real sessions on the Operator's account from inside the test suite (seen on Linux with socat, D99).
+    const hook = NodePath.join(co, ".claude", "hooks", "pre-tool-use")
+    renameSync(hook, `${hook}.aside`)
+    try {
+      const r = holdco("smoke", "--cap", "0.5")
+      expect(r.status).toBe(1)
+      expect(r.stderr).toContain("doctor failed")
+      expect(holdco("ticket", "list").stdout).not.toContain("Smoke test")
+    } finally {
+      renameSync(`${hook}.aside`, hook)
+    }
   })
   test("doctor checks declared executors and github merges", () => {
     const path = NodePath.join(co, "company.yaml")
