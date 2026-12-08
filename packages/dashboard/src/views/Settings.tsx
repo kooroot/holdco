@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { toast, useAct, useSnapshot } from "../hooks.ts"
 import { cn, Button, Card, Empty, Head, Meter, Pill, Td, Th, ui } from "../ui.tsx"
 import { t, useLang, LANGS, setLang, type Lang } from "../i18n.ts"
-import { ago, usd } from "../format.ts"
+import { ago, FAULT_TEXT, left, usd } from "../format.ts"
 import { api, type Snapshot } from "../api.ts"
 import { style } from "../../zyzz.config.ts"
 
@@ -120,8 +120,10 @@ const Engines = ({ S, refresh }: { S: Snapshot; refresh: () => void }) => {
               {r.update ? <Pill tone="signal">{t("{v} available", { v: r.update })}</Pill> : r.latest ? <Pill tone="ok">{t("up to date")}</Pill> : null}
               {r.unverified ? <div {...ui.muted()}>{t("{v} is installed here but its checks have not passed, so it is not used.", { v: r.unverified })}</div> : null}
               {r.error ? <div {...ui.muted()}>{t("Could not check: {e}", { e: r.error })}</div> : null}
+              {r.fault ? <div style={{ marginTop: 4 }}><Pill tone="bad">{t(FAULT_TEXT[r.fault.kind] ?? r.fault.kind)}</Pill> <span {...ui.muted()}>{r.fault.detail} — {t("Sessions on it wait and no ticket is charged an attempt. Next try {t}.", { t: r.fault.until <= S.now ? t("now") : t("in {t}", { t: left(Math.max(60_000, r.fault.until - S.now)) }) })}</span></div> : null}
             </div>
             <div {...ui.row()} style={{ gap: 6 }}>
+              {r.fault ? <Button sm disabled={busy !== null} title={t("Start a session on this engine at the next tick instead of waiting. Use it after logging in again or adding credit.")} onClick={() => void run(`resume:${r.engine}`, { kind: "engine_resume", engine: r.engine as "claude" | "codex" })}>{t("Try now")}</Button> : null}
               {r.update ? <Button sm tone="primary" disabled={busy !== null} onClick={() => void run(`update:${r.engine}`, { kind: "engine_update", engine: r.engine as "claude" | "codex", version: r.update as string }, r.engine)}>{busy === `update:${r.engine}` ? t("Installing and checking…") : t("Update to {v}", { v: r.update })}</Button> : null}
               {(r.from === "company" || r.unverified) && r.update !== r.shipped ? <Button sm disabled={busy !== null} title={t("Remove this company's install; sessions go back to the client the kernel ships with.")} onClick={() => void run(`revert:${r.engine}`, { kind: "engine_revert", engine: r.engine as "claude" | "codex" }, r.engine)}>{t("Back to {v}", { v: r.shipped ?? "?" })}</Button> : null}
             </div>

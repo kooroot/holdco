@@ -75,7 +75,9 @@ export const QuotaView = Schema.Struct({
 })
 export const Department = Schema.Struct({ id: Str, share: Num, open: Num, senior: Str, running: Num, actions: Schema.Array(Str) })
 /** The client (SDK and bundled CLI) one engine's sessions run on, and the newer one on offer (engine/client.ts). */
-export const EngineClientRow = Schema.Struct({ engine: Str, package: Str, version: NullStr, from: Schema.Literals(["company", "adapter", "missing"]), shipped: NullStr, unverified: NullStr, latest: NullStr, update: NullStr, error: NullStr })
+export const EngineClientRow = Schema.Struct({ engine: Str, package: Str, version: NullStr, from: Schema.Literals(["company", "adapter", "missing"]), shipped: NullStr, unverified: NullStr, latest: NullStr, update: NullStr, error: NullStr,
+  /** D98: the engine is failing sessions for a reason that is not the work; sessions on it wait until `until`, then one tries. */
+  fault: Schema.NullOr(Schema.Struct({ kind: Schema.Literals(["limit", "billing", "auth", "outage"]), detail: Str, since: Num, until: Num, strikes: Num })) })
 export const EngineClients = Schema.Struct({ checked_at: NullNum, rows: Schema.Array(EngineClientRow) })
 export const Org = Schema.Struct({ executive: Str, improvement: Bool, juniors: Bool, departments: Schema.Array(Department), roles: Schema.Record(Str, Str), by_department: Schema.Record(Str, Str), engines: Schema.Array(Str), models: Schema.Record(Str, Schema.Array(Str)), unavailable: Schema.Record(Str, Str) })
 export const Settings = Schema.Struct({
@@ -139,7 +141,7 @@ export const TicketDetail = Schema.Struct({
   cost: Num,
   /** D90: the statement hash of the ticket now, and every check the kernel ran for it (which commit, which statement). */
   statement: Str,
-  check_runs: Schema.Array(Schema.Struct({ id: Num, session_id: Str, at: Num, name: Str, command: Str, passed: Bool, exit_code: NullNum, duration_ms: Num, commit_sha: Str, statement: Str, overlaid: Schema.Array(Str), sandbox: Str })),
+  check_runs: Schema.Array(Schema.Struct({ id: Num, session_id: Str, at: Num, name: Str, command: Str, passed: Bool, ran: Bool, exit_code: NullNum, duration_ms: Num, commit_sha: Str, statement: Str, overlaid: Schema.Array(Str), sandbox: Str })),
 })
 export type TicketDetail = typeof TicketDetail.Type
 
@@ -188,6 +190,7 @@ export const Action = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("engine_check") }),
   Schema.Struct({ kind: Schema.Literal("engine_update"), engine: Schema.Literals(["claude", "codex"]), version: Schema.optionalKey(Str) }),
   Schema.Struct({ kind: Schema.Literal("engine_revert"), engine: Schema.Literals(["claude", "codex"]) }),
+  Schema.Struct({ kind: Schema.Literal("engine_resume"), engine: Schema.Literals(["claude", "codex"]) }),
   Schema.Struct({ kind: Schema.Literal("project_add"), path: Str, id: Schema.optionalKey(Str), class: Schema.optionalKey(ProjectClass), share: Schema.optionalKey(Num), verify: Schema.optionalKey(Str), create: Schema.optionalKey(Bool) }),
   Schema.Struct({ kind: Schema.Literal("project_set"), id: Str, share: Schema.optionalKey(Num), class: Schema.optionalKey(ProjectClass), verify: Schema.optionalKey(Str), kill_criteria: Schema.optionalKey(NullStr), min_tier: Schema.optionalKey(Schema.NullOr(Tier)) }),
   Schema.Struct({ kind: Schema.Literal("project_shares"), shares: Schema.Record(Str, Num) }),

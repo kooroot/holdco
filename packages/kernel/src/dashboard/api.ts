@@ -22,11 +22,13 @@ import { latestReleaseTag } from "../supervisor/org.ts"
 import { idleWakeMs, Supervisor, WORK_WAKE_MS } from "../supervisor/supervisor.ts"
 import { defaultBranch } from "../supervisor/worktrees.ts"
 import { aheadOfWeek, quotaPolicy, quotaVerdict, readQuota } from "../supervisor/quota.ts"
+import { type Breaker, clearBreaker, readBreaker, tripped } from "../supervisor/breaker.ts"
 import { translationsFor } from "../supervisor/i18n.ts"
 import { resolveProposal, type StoredProposal } from "../supervisor/ask.ts"
 import { buildLabel, pendingRestart } from "../config/build.ts"
 import { allProgress, type ProjectProgress } from "../supervisor/roadmap.ts"
 
+const faultRow = (b: Breaker | undefined) => (tripped(b) ? { kind: b.kind, detail: b.detail, since: b.since, until: b.until, strikes: b.strikes } : null)
 const DAY = 86_400_000
 
 export class ActionError extends Error {}
@@ -169,6 +171,12 @@ export const snapshot = (ctx: DashboardContext) => {
     if (live) return w("session", null, live.role)
     if (t.project && ["triaged", "rejected", "ready_for_verification"].includes(t.state) && config.projects.find((p) => p.id === t.project)?.paused) return w("project_paused", null, t.project)
     if (t.not_before !== null && t.not_before > now && ["triaged", "rejected", "ready_for_verification"].includes(t.state)) return w("retry", t.not_before, `attempt ${t.attempts + 1}`) // D94
+    // D98: the engine this ticket's next session runs on is waiting out a fault
+    if (["triaged", "rejected", "ready_for_verification"].includes(t.state)) {
+      const kind = t.state === "ready_for_verification" ? "verification" : t.department === "improvement" ? "improvement" : "senior"
+      const b = readBreaker(store, assignmentFor(config, kind, kind === "senior" ? t.department : undefined).engine)
+      if (tripped(b) && b.until > now) return w(`engine_${b.kind}`, b.until, b.engine)
+    }
     switch (t.state) {
       case "new": return w("ceo_triage", nextCeo(t.updated_at))
       case "triaged": case "rejected": {
@@ -232,7 +240,7 @@ export const snapshot = (ctx: DashboardContext) => {
     checked_at: latest?.checked_at ?? null,
     rows: (Object.keys(config.engines) as Array<EngineId>).map((id) => {
       const c = clientOfEngine(ctx, id)
-      return { engine: id, package: c.package, version: c.version ?? null, from: c.from, shipped: c.shipped ?? null, unverified: c.unverified ?? null, latest: latest?.latest[id] ?? null, update: updateFor(c, latest) ?? null, error: latest?.errors[id] ?? null }
+      return { engine: id, package: c.package, version: c.version ?? null, from: c.from, shipped: c.shipped ?? null, unverified: c.unverified ?? null, latest: latest?.latest[id] ?? null, update: updateFor(c, latest) ?? null, error: latest?.errors[id] ?? null, fault: faultRow(readBreaker(store, id)) }
     }),
   }
   const strategyPath = NodePath.join(ctx.root, "governance", "strategy.md")
@@ -404,6 +412,7 @@ export type Action =
   | { kind: "engine_check" }
   | { kind: "engine_update"; engine: EngineId; version?: string }
   | { kind: "engine_revert"; engine: EngineId }
+  | { kind: "engine_resume"; engine: EngineId }
   | { kind: "project_add"; path: string; id?: string; class?: ProjectClass; share?: number; verify?: string; create?: boolean }
   | { kind: "project_set"; id: string; share?: number; class?: ProjectClass; verify?: string; kill_criteria?: string | null; min_tier?: Tier | null }
   | { kind: "project_shares"; shares: Readonly<Record<string, number>> }
@@ -609,6 +618,13 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       // D91: a running session is handed the note mid-run; where exactly depends on its engine, which the supervisor knows
       const live = store.openSessions().find((x) => x.ticket_id === t.id && (x.kind === "senior" || x.kind === "improvement" || x.kind === "verification"))
       return { ok: true, id, reaches: ctx.supervisor ? ctx.supervisor.steerReach(t.id) : live ? `the running ${live.kind} session mid-run where its engine allows (holdco engines), or else the next session` : "the next session on this ticket" }
+    }
+    case "engine_resume": {
+      // D98: the Operator fixed what stopped the engine (logged in, added credit): the next session on it starts without waiting out the rest
+      if (!ctx.config().engines[a.engine]) throw new ActionError(`engine '${a.engine}' is not configured`)
+      const held = tripped(readBreaker(store, a.engine))
+      clearBreaker(store, a.engine)
+      return { ok: true, note: held ? `${a.engine}: sessions start again at the next tick` : `${a.engine} was not waiting` }
     }
     case "engine_check": {
       const latest = await checkLatest(ctx.root, Object.keys(ctx.config().engines) as Array<EngineId>, now, (ctx.clientDeps ?? liveClientDeps).lookup)

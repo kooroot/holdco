@@ -117,6 +117,29 @@ describe("results", () => {
   for (const [sub, status] of [["error_max_turns", "max_turns"], ["error_max_budget_usd", "max_budget"], ["error_during_execution", "error"]] as const) {
     test(`${sub} → ${status}`, () => expect(fromResult(result(sub)).status).toBe(status))
   }
+  // D98: a turn whose reply was an API error still ends as subtype "success"; is_error is what says it failed
+  test("a success result that carries an API error is a failed session, not a finished one", () => {
+    const o = fromResult(result("success", { is_error: true, result: "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}", api_error_status: 529 }), "sid")
+    expect(o).toMatchObject({ status: "error", finalText: "", error: expect.stringContaining("529"), fault: { kind: "outage" } })
+    expect(o.report).toBeUndefined()
+  })
+  test("the cause the SDK names is the fault: limit, credit, login, outage — and a reset time rides on a limit", () => {
+    const failed = (apiError: string, extra: object = {}) => fromResult(result("success", { is_error: true, result: `refused: ${apiError}`, ...extra }), "sid", { apiError: apiError as never, resetsAt: 1_800_000_000_000 })
+    expect(failed("rate_limit").fault).toEqual({ kind: "limit", detail: "refused: rate_limit", resetsAt: 1_800_000_000_000 })
+    expect(failed("billing_error").fault).toEqual({ kind: "billing", detail: "refused: billing_error" })
+    expect(failed("account_on_hold").fault?.kind).toBe("billing")
+    for (const e of ["authentication_failed", "oauth_org_not_allowed", "verification_required", "cloud_credential_error"]) expect(failed(e).fault?.kind).toBe("auth")
+    for (const e of ["overloaded", "server_error"]) expect(failed(e).fault?.kind).toBe("outage")
+    // the session's own: a bad request, an unknown model, an answer cut at the output limit
+    for (const e of ["invalid_request", "model_not_found", "max_output_tokens", "unknown"]) expect(failed(e)).toMatchObject({ status: "error" })
+    for (const e of ["invalid_request", "model_not_found", "max_output_tokens", "unknown"]) expect(failed(e).fault).toBeUndefined()
+  })
+  test("without a named cause the HTTP status decides; a turn that ran out of turns or budget has no fault", () => {
+    const by = (status: number) => fromResult(result("success", { is_error: true, result: "refused", api_error_status: status })).fault?.kind
+    expect([429, 402, 401, 500, 503, 529, 400, 404].map(by)).toEqual(["limit", "billing", "auth", "outage", "outage", "outage", undefined, undefined])
+    expect(fromResult(result("error_max_turns"), "sid", { apiError: "rate_limit" }).fault).toBeUndefined()
+    expect(fromResult(result("error_during_execution", { errors: ["API Error: Connection error."] }), "sid", { apiError: "server_error" })).toMatchObject({ status: "error", error: "error_during_execution: API Error: Connection error.", fault: { kind: "outage", detail: "API Error: Connection error." } })
+  })
 })
 
 test("Claude Code needs no kernel compensation", () => expect(compensations(capabilities)).toEqual([]))

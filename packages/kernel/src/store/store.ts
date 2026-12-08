@@ -256,6 +256,8 @@ export interface CheckRun {
   readonly name: string
   readonly command: string
   readonly passed: boolean
+  /** D98: false when the command never reached an exit of its own (not started, killed, the sandbox failed): neither a pass nor a failure of the branch. */
+  readonly ran: boolean
   readonly exit_code: number | null
   readonly duration_ms: number
   /** The branch head that was checked, and the statement it was checked for. */
@@ -354,6 +356,7 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, ddl:
   ["tickets", "not_before", "INTEGER"],
   ["tickets", "key", "TEXT"],
   ["check_runs", "sandbox", "TEXT NOT NULL DEFAULT 'none'"],
+  ["check_runs", "ran", "INTEGER NOT NULL DEFAULT 1"],
   ["ticket_comments", "seen_at", "INTEGER"],
   ["ticket_comments", "seen_via", "TEXT"],
   // D85: an action is recorded as `started` before its external command runs, so a crash leaves evidence
@@ -824,12 +827,12 @@ export class Store {
     return this.db.query<{ verdict: string; overall: number; confidence: string; at: number; payload: string; commit_sha: string | null; statement: string | null }, [string]>("SELECT verdict, overall, confidence, at, payload, commit_sha, statement FROM verdicts WHERE ticket_id = ? ORDER BY id DESC LIMIT 1").get(ticketId) ?? undefined
   }
   addCheckRun(r: Omit<CheckRun, "id">) {
-    this.db.run("INSERT INTO check_runs(ticket_id, session_id, at, name, command, passed, exit_code, duration_ms, commit_sha, statement, overlaid, tail, sandbox) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      [r.ticket_id, r.session_id, r.at, r.name, r.command, r.passed ? 1 : 0, r.exit_code, r.duration_ms, r.commit_sha, r.statement, JSON.stringify(r.overlaid), r.tail, r.sandbox])
+    this.db.run("INSERT INTO check_runs(ticket_id, session_id, at, name, command, passed, exit_code, duration_ms, commit_sha, statement, overlaid, tail, sandbox, ran) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [r.ticket_id, r.session_id, r.at, r.name, r.command, r.passed ? 1 : 0, r.exit_code, r.duration_ms, r.commit_sha, r.statement, JSON.stringify(r.overlaid), r.tail, r.sandbox, r.ran ? 1 : 0])
   }
   /** Every check the kernel ran for a ticket, oldest first. */
   checkRuns(ticketId: string): Array<CheckRun> {
-    return this.db.query<Record<string, unknown>, [string]>("SELECT * FROM check_runs WHERE ticket_id = ? ORDER BY id").all(ticketId).map((r) => ({ ...r, passed: r["passed"] === 1, overlaid: JSON.parse(String(r["overlaid"])) as Array<string> }) as unknown as CheckRun)
+    return this.db.query<Record<string, unknown>, [string]>("SELECT * FROM check_runs WHERE ticket_id = ? ORDER BY id").all(ticketId).map((r) => ({ ...r, passed: r["passed"] === 1, ran: r["ran"] !== 0, overlaid: JSON.parse(String(r["overlaid"])) as Array<string> }) as unknown as CheckRun)
   }
   verdictsSince(since: number): Array<{ ticket_id: string; verdict: string; overall: number; confidence: string; at: number }> {
     return this.db.query<{ ticket_id: string; verdict: string; overall: number; confidence: string; at: number }, [number]>("SELECT ticket_id, verdict, overall, confidence, at FROM verdicts WHERE at >= ? ORDER BY at").all(since)

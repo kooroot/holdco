@@ -230,7 +230,20 @@ export interface RunExecutorOptions {
   readonly onUnknown?: (outputs: Record<string, unknown>) => void
 }
 
-interface Ran { readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly error?: string }
+export interface Ran { readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly error?: string }
+
+/**
+ * D98: did a check's command run to an exit of its own? `not_run`: it could not be started, it was killed (the
+ * deadline, the host), the shell could not execute it (126, 127), or the sandbox wrapper failed before it. None of
+ * those says the branch is wrong, so none of them is a rejection.
+ */
+export const checkResult = (r: Ran): "passed" | "failed" | "not_run" => {
+  if (r.error !== undefined || r.status === null) return "not_run"
+  if (r.status === 0) return "passed"
+  if (r.status === 126 || r.status === 127) return "not_run"
+  if (r.stdout === "" && /^(?:bwrap|sandbox-exec): /m.test(r.stderr)) return "not_run"
+  return "failed"
+}
 
 /** The one postcheck run after an unknown outcome may take at most this long. */
 const POSTCHECK_AFTER_UNKNOWN_MS = 2 * 60_000

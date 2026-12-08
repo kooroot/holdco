@@ -52,6 +52,8 @@ Supervised sessions do not rely on these: identity is in the closure and the ses
 
 Verified against `@anthropic-ai/claude-agent-sdk` type definitions (0.3.310 at first; the adapter now ships with and typechecks against 0.3.337, and a company can install a newer one with `holdco engines update claude`, D97 — the Claude probe checks host dependencies only, so such an update is not exercised beyond install and resolution): every option in §1, the result subtypes, `total_cost_usd`, `structured_output`, the hook callback signature. The adapter is typechecked against them and unit-tested (`test/claude.test.ts`).
 
+**Failed API calls (D98).** A turn whose reply was an API error ends as a result with `subtype: "success"`, `is_error: true`, the error text in `result` and, when there was an HTTP response, `api_error_status` (read from the 0.3.337 CLI the SDK bundles). The adapter reports that as status `error`, not as a finished session. The cause comes from `SDKAssistantMessageError` on the last top-level assistant message, else from the status: `rate_limit` / 429 → `limit`; `billing_error`, `account_on_hold` / 402 → `billing`; `authentication_failed`, `oauth_org_not_allowed`, `verification_required`, `cloud_credential_error` / 401 → `auth`; `overloaded`, `server_error` / 5xx → `outage`. `invalid_request`, `model_not_found`, `max_output_tokens` and `unknown` are the session's own failure. A refused rate-limit window's reset time rides on a `limit` fault. Not exercised against the live API.
+
 Confirm on a live session before relying on them (M3):
 
 | Item | Why it matters | Fallback |
@@ -83,6 +85,8 @@ The guard binary takes about 12 ms per tool call (TS + Effect, `process.env` and
 ### 4. 검증 상태
 
 SDK 타입 정의(처음 0.3.310, 지금은 0.3.337을 싣고 그 타입으로 검사. 더 새 버전은 `holdco engines update claude`로 회사에 설치할 수 있으나 Claude probe는 호스트 의존성만 확인함)로 §1의 모든 옵션과 결과 타입을 확인했고, 어댑터는 그 타입으로 타입 검사와 단위 테스트를 거쳤습니다. managed 키 유지 여부(R1), 호스트 샌드박스, 바이너리 훅의 종료 코드 2 차단은 M3 실사용 세션에서 확인합니다.
+
+**실패한 API 호출 (D98).** 응답이 API 오류였던 턴은 `subtype: "success"`, `is_error: true`인 결과로 끝나고 오류 문구는 `result`에, HTTP 응답이 있었다면 `api_error_status`에 담깁니다(SDK에 들어 있는 0.3.337 CLI에서 확인). 어댑터는 이를 완료된 세션이 아니라 `error`로 보고합니다. 원인은 마지막 최상위 assistant 메시지의 `SDKAssistantMessageError`, 없으면 상태 코드로 정합니다: `rate_limit`/429는 한도, `billing_error`·`account_on_hold`/402는 크레딧, `authentication_failed` 등/401은 로그인, `overloaded`·`server_error`/5xx는 장애. `invalid_request`, `model_not_found`, `max_output_tokens`, `unknown`은 세션 자체의 실패입니다. 실제 API를 상대로는 돌려보지 않았습니다.
 
 ### 5. 성능
 

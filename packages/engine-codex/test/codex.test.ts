@@ -181,6 +181,22 @@ describe("cost and events", () => {
     expect(s.actions).toBe(2)
     expect(s.outcome(price, false, true)).toMatchObject({ status: "success", report: { verdict: "approve" }, costSource: "price_table", engineSessionId: "th1", turns: 1 })
   })
+  // D98: both sequences are what `codex exec --json` 0.174.0 printed when a stand-in provider cut the stream once, then always
+  test("a reconnect notice is not a failure: the turn that completes after it succeeded", () => {
+    const s = new CodexRunState()
+    s.apply({ type: "error", message: "Reconnecting... 1/5 (stream disconnected before completion: stream closed before response.completed)" })
+    s.apply({ type: "item.completed", item: { id: "1", type: "agent_message", text: "done" } })
+    s.apply({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 } })
+    expect(s.outcome(price, false, false)).toMatchObject({ status: "success", finalText: "done", turns: 1 })
+    expect(s.outcome(price, false, false).error).toBeUndefined()
+  })
+  test("a turn that fails after its reconnects is an error, with the client's last word", () => {
+    const s = new CodexRunState()
+    s.apply({ type: "error", message: "Reconnecting... 1/1 (stream disconnected before completion: stream closed before response.completed)" })
+    s.apply({ type: "error", message: "stream disconnected before completion: stream closed before response.completed" })
+    s.apply({ type: "turn.failed", error: { message: "stream disconnected before completion: stream closed before response.completed" } })
+    expect(s.outcome(price, false, false)).toMatchObject({ status: "error", error: "stream disconnected before completion: stream closed before response.completed" })
+  })
   test("a failed turn is an error; an abort wins over everything", () => {
     const s = new CodexRunState()
     s.apply({ type: "turn.failed", error: { message: "boom" } })

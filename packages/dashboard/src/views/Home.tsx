@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router"
 import { cx } from "zyzz"
 import { style, vars } from "../../zyzz.config.ts"
-import { ago, left, locale, STATE_LABEL, usd } from "../format.ts"
+import { ago, FAULT_TEXT, left, locale, STATE_LABEL, usd } from "../format.ts"
 import { useSnapshot } from "../hooks.ts"
 import { useNewTicket, useOpenTicket } from "../nav.ts"
 import { etaText, waitingText } from "../ticket/Waiting.tsx"
@@ -63,6 +63,8 @@ export const Home = () => {
           if (stalled.length) moves.push({ to: "/tickets", main: t("{n} tickets are stuck", { n: stalled.length }), sub: `${stalled[0]!.ticket_id}: ${stalled[0]!.stall!.reason}`, hot: true })
           if (S.interrupts.length && !S.interrupts.some((i) => i.level === "L5")) moves.push({ to: "/controls", main: t("{n} interrupts active", { n: S.interrupts.length }), sub: t("Resume them when the reason is gone") })
           for (const q of S.quotas) if (q.verdict.kind !== "ok") moves.push({ to: "/spend", main: q.verdict.kind === "pause" ? t("{e} is paused: {w}", { e: q.engine, w: q.windows.map((w) => `${w.label} ${Math.round(w.used_pct)}%`).join(" · ") }) : t("{e} is pacing the week: core projects only", { e: q.engine }), sub: q.verdict.reason ?? "", hot: false })
+          // D98: an engine failing sessions for a reason that is not the work; a login or credit problem needs the Operator
+          for (const r of S.engine_clients.rows) if (r.fault) moves.push({ to: "/settings", main: t("{e} is not serving sessions: {w}", { e: r.engine, w: t(FAULT_TEXT[r.fault.kind] ?? r.fault.kind) }), sub: r.fault.detail, hot: r.fault.kind === "auth" || r.fault.kind === "billing" })
           if (S.audit.due && S.audit.sample.length) moves.push({ to: "/audit", main: t("Weekly audit due: grade {n} tickets", { n: S.audit.sample.length }), sub: t("Ten minutes; it keeps the judge calibrated") })
           const hot = moves.some((m) => m.hot)
           return (

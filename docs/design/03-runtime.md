@@ -65,7 +65,7 @@ Every state has exactly one owner, and the supervisor dispatches that owner. No 
 | `new` | CEO (triage, each cycle) | → `triaged` or `declined`. Without a CEO: a triage item in the Operator's daily inbox |
 | `triaged`, `rejected` | producing department senior | session in the ticket worktree `t-<id>` (§8) |
 | `in_progress` | that session | `ticket_update` → `ready_for_verification` or `blocked` (D89: or `dead_end`, blocked with the claimed kind); `ticket_split` → `triaged`, held by its new parts |
-| `ready_for_verification` | Verification | D90: the kernel first runs `verify` and the checks the ticket requires in the worktree (checker paths the branch changed are read from the default branch), records each run, and rejects on a failure without a judge; then a session in a fresh read-only worktree `v-<id>` of the PR head; `verdict_submit` → `verified` or `rejected` (a rejection counts as an attempt). The verdict is stored with the branch head and statement it judged; if either differs when the action is about to execute, the ticket returns here |
+| `ready_for_verification` | Verification | D90: the kernel first runs `verify` and the checks the ticket requires in the worktree (checker paths the branch changed are read from the default branch), records each run, and rejects on a failure without a judge (D98: a command that never reached an exit of its own — killed at `verify_timeout`, not started, stopped by the sandbox wrapper — is not a failure: the ticket stays here and is checked again, and after two such runs on the same head it is `blocked` for a decision, with no attempt counted); then a session in a fresh read-only worktree `v-<id>` of the PR head; `verdict_submit` → `verified` or `rejected` (a rejection counts as an attempt). The verdict is stored with the branch head and statement it judged; if either differs when the action is about to execute, the ticket returns here |
 | `verified` | kernel | `tierForChange` on the diff. T0/T1 with gates met → executor runs the action → `done`. T2/T3 → `awaiting_approval` (stage `needs_proposal`) |
 | `awaiting_approval` / `needs_proposal` | CEO (batched in the next cycle) | proposal per `approvals.md` §2 → `needs_review`. Without a CEO the kernel drafts the proposal from the ticket and PR |
 | `awaiting_approval` / `needs_review` | COO | concur → T2: executor runs it, `done` with an open challenge window; T3: inbox with the COO's position attached. Object → inbox with both positions. No answer within `blocked_after` → inbox. Without a COO this stage is skipped and every item goes to the inbox (T2 runs as T3) |
@@ -142,6 +142,7 @@ Sessions are engine-neutral (D35). The kernel builds one `SessionSpec` and hands
 | `success`, state moved by tools | confirmed | — |
 | `success`, report says partial or stopped | requeue, or `blocked` if the stop needs a decision | +1 |
 | `max_turns`, `error`, `timeout` | requeue | +1 |
+| `error` with a `fault` (D98: limit, billing, auth, outage) | requeue; the engine is waited on, then tried by one session (`breaker.ts`) | — |
 | `max_budget` | requeue only if the share has room | +1 |
 | `aborted` by an interrupt | flagged, no penalty (§10) | — |
 | no outcome (process died) | reaper | +1 |
@@ -295,7 +296,8 @@ The supervisor pings `heartbeat_url_env` every tick; an external cron-monitoring
 | Session hangs | `session_timeout` | abort, requeue |
 | Supervisor crashes | service manager | restart; boot recovery |
 | Host down | heartbeat silence | external switch alerts |
-| Model API 429 / 5xx | `error` outcome | requeue with `Schedule.exponential` + jitter; repeated → warning |
+| Model API 429 / 5xx, expired login, no credit (D98) | `error` outcome with a `fault` | ticket requeued with no attempt; no session starts on that engine for 1 min, then one tries, doubling to 30 min while it keeps failing; warning (critical for login and credit, which need the Operator: `holdco engines resume <engine>` after fixing) |
+| A kernel check cannot run (D98) | no exit status, exit 126/127, or the sandbox wrapper failed | not a rejection: checked again after 1 min; twice on one head → `blocked` |
 | Budget exhausted | ledger | role skipped by the gate; warning at 80% |
 | COO silent | `blocked_after` | item goes to the inbox |
 | CEO session fails | outcome | proposals and triage retry next cycle; digest still rendered by the kernel |
@@ -359,7 +361,7 @@ L4/L5면 아무것도 하지 않습니다. 매 틱 검증 대기 → 승인 대�
 - **예산.** Claude는 엔진 안의 `maxBudgetUsd`, 비용 대신 토큰만 보고하는 Codex는 커널이 사용량 보고마다 토큰 × 가격표로 계산해 상한에서 중단합니다.
 - 회사 도구는 두 엔진 모두 같은 MCP 엔드포인트로 받습니다(D36). 엔진 고유 서브에이전트는 끕니다(D37).
 
-결과 매핑은 위 표와 같습니다. 어댑터는 엔진별 결과 타입 대신 `Outcome` 하나를 돌려주고, 인터럽트로 중단된 세션은 시도 횟수 없이 표시만 붙습니다. `max_attempts`를 넘으면 `blocked`(주인은 CEO, 없으면 운영자)가 됩니다. 원장에는 비용과 출처(`engine` 또는 `price_table`)를 함께 기록합니다.
+결과 매핑은 위 표와 같습니다. D98: 오류의 원인이 엔진 쪽(한도, 크레딧, 로그인, 장애)이면 시도 횟수 없이 재대기하고, 그 엔진은 1분(계속 실패하면 최대 30분까지 두 배씩) 기다린 뒤 세션 하나로 다시 시도합니다. 커널 검사가 스스로 종료에 이르지 못한 경우(타임아웃 종료, 시작 실패, 샌드박스 래퍼 실패)는 반려가 아니며, 1분 뒤 다시 검사하고 같은 헤드에서 두 번 그러면 `blocked`로 보냅니다. 어댑터는 엔진별 결과 타입 대신 `Outcome` 하나를 돌려주고, 인터럽트로 중단된 세션은 시도 횟수 없이 표시만 붙습니다. `max_attempts`를 넘으면 `blocked`(주인은 CEO, 없으면 운영자)가 됩니다. 원장에는 비용과 출처(`engine` 또는 `price_table`)를 함께 기록합니다.
 
 ### 7. 임대와 크래시 복구
 

@@ -19,7 +19,9 @@ import { effectiveTier, tierForChange, UnknownAction } from "../policy/tiers.ts"
 import { demotionDue, graduationCheck } from "../policy/graduation.ts"
 import { evaluateGuard } from "../hooks/guard.ts"
 import { evaluateInterrupts } from "../hooks/interrupts.ts"
-import type { Engine, Outcome, RoleDefinition, SessionEvent, SessionSpec } from "../engine/types.ts"
+import type { Engine, EngineFault, Outcome, RoleDefinition, SessionEvent, SessionSpec } from "../engine/types.ts"
+import { FAULT_LABEL, faultOf, needsOperator } from "../engine/fault.ts"
+import { BREAKER, breakerVerdict, readBreaker, settle, strike, tripped, writeBreaker } from "./breaker.ts"
 import { appendSessionEvent } from "./journal.ts"
 import { renderVerify } from "../config/projects.ts"
 import { hashText, pendingTexts, tr, TRANSLATION_DAILY_USD, translatorFor } from "./i18n.ts"
@@ -38,7 +40,7 @@ import { CeoCycleReport, Proposal } from "../protocol/approval.ts"
 import { Verdict } from "../protocol/verdict.ts"
 import { END_STATES, HeldForRecovery, statementHash, Store, type Ticket, TRANSITIONS } from "../store/store.ts"
 import { clear as clearInterrupt, raise as raiseInterrupt, readControl } from "./control.ts"
-import { type ExecResult, executorEnv, executorKind, mergeBranch, mergeViaGithub, OUTCOME_UNKNOWN, runAsync, runExecutor } from "./executors.ts"
+import { checkResult, type ExecResult, executorEnv, executorKind, mergeBranch, mergeViaGithub, OUTCOME_UNKNOWN, runAsync, runExecutor } from "./executors.ts"
 import { consoleNotifier, type Notifier } from "./notify.ts"
 import { Org, projectInstructions } from "./org.ts"
 import { decideSandbox, type SandboxDecision, wrap as sandboxWrap } from "./sandbox.ts"
@@ -77,6 +79,10 @@ interface Running {
   readonly org: Org
   toolErrors: Map<string, number>
 }
+
+/** D98: a check that could not run is tried this many times on one branch head before the ticket is blocked for a decision, this far apart. */
+const CHECK_NOT_RUN_LIMIT = 2
+const CHECK_RETRY_MS = 60_000
 
 /** Below this much remaining budget a share counts as exhausted: no session could do anything with it. */
 const MIN_SESSION_USD = 0.05
@@ -1093,7 +1099,9 @@ export class Supervisor {
     // Work that only the CEO can move, and that appeared after its last run: wake it (debounced), instead of
     // letting a verified T2 ticket sit until the daily cycle. Work the CEO already saw waits for the cycle.
     const ceoWork = ceoWorkSince(this.store, lastCeo)
-    if (this.config.modules.executive !== "none" && (this.due("ceo", durationMs(this.config.policy.executive.ceo_cycle), now) || (idleWake && this.due("ceo", 0, now) && (this.store.setMeta("ceo_idle_streak", String(streak + 1)), true)) || (ceoWork && this.due("ceo", WORK_WAKE_MS, now)))) this.ceoCycle(now)
+    // D98: a cycle is not started on an engine that is waiting out a fault; it stays due and runs when the engine may be tried
+    const held = (kind: RoleKind) => this.engineWait(assignmentFor(this.config, kind).engine, now) !== undefined
+    if (this.config.modules.executive !== "none" && !held("ceo") && (this.due("ceo", durationMs(this.config.policy.executive.ceo_cycle), now) || (idleWake && this.due("ceo", 0, now) && (this.store.setMeta("ceo_idle_streak", String(streak + 1)), true)) || (ceoWork && this.due("ceo", WORK_WAKE_MS, now)))) this.ceoCycle(now)
     if (this.config.modules.executive === "ceo+coo") this.cooReviews(now)
     else for (const t of this.store.ticketsIn(["awaiting_approval"]).filter((x) => x.approval_stage === "needs_review")) this.store.setStage(t.id, "inbox", now) // no COO in this organization: the Operator reviews
     if (this.due("tripwires", durationMs(this.config.runtime.tick), now)) this.tripwires(now)
@@ -1106,7 +1114,7 @@ export class Supervisor {
     if (this.config.modules.improvement.enabled && !frozen) {
       const lastImp = this.lastJob.get("improvement") ?? 0
       const finishedSince = this.store.allTickets().filter((t) => END_STATES.has(t.state) && t.updated_at > lastImp && t.department !== "improvement").length
-      if (this.due("improvement", WEEK, now) || (finishedSince >= 10 && this.due("improvement", 2 * DAY, now))) this.improvementCycle(now)
+      if (!held("improvement") && (this.due("improvement", WEEK, now) || (finishedSince >= 10 && this.due("improvement", 2 * DAY, now)))) this.improvementCycle(now)
     }
     if (this.due("digest", WEEK, now)) this.digest(now)
     if (this.dueAt("inbox-batch", this.config.policy.inbox.batch_at, now)) this.inboxBatch(now)
@@ -1175,7 +1183,7 @@ export class Supervisor {
       `Open tickets: ${this.store.ticketsIn(["new", "triaged", "in_progress", "ready_for_verification", "verified", "awaiting_approval", "rejected", "blocked"]).length}. The company stops when nothing is open, so for every objective in governance/strategy.md that no open ticket serves, open the next concrete ticket with ticket_create (they start triaged): small, one deliverable, testable done criteria, and cite the objective or the product observation it answers. Check existing tickets before creating another. Open nothing for what the strategy does not name — no maintenance or refactoring to keep departments busy; when every objective is served or met, open nothing and say in the report what evidence or decision would change that. Keep the inbox small: escalate only what policy or genuinely new judgment requires.`,
       "End with the structured cycle report.",
     ].join("\n")
-    void this.startSession({ ticketId: "CEO-CYCLE", role, cwd: this.root, prompt, outputSchema: jsonSchema(CeoCycleReport), onOutcome: (o) => {
+    void this.startSession({ ticketId: "CEO-CYCLE", role, cwd: this.root, prompt, outputSchema: jsonSchema(CeoCycleReport), job: "ceo", onOutcome: (o) => {
       const rep = decode(CeoCycleReport, o.report)
       if (rep) this.writeReport("health", `ceo-${new Date(now).toISOString().slice(0, 10)}`, rep.narrative)
     } })
@@ -1194,6 +1202,7 @@ export class Supervisor {
         this.store.inboxAdd("coo_timeout", t.id, { title: `${t.id}: the COO did not answer; ${this.tx(t.title)}`, proposal: this.store.proposal(t.id)?.proposal, note: "the CEO's proposal waited for a COO review past blocked_after; approve executes it, reject declines" }, now, this.isCore(t) ? "urgent" : "routine")
       }
     }
+    if (this.engineWait(assignmentFor(this.config, "coo").engine, now) !== undefined) return // D98
     if (!this.due("coo", Math.min(after, 30 * 60_000), now)) return
     this.maybeInjectCanary(now)
     const batch = this.store.ticketsIn(["awaiting_approval"]).filter((t) => t.approval_stage === "needs_review")
@@ -1203,7 +1212,7 @@ export class Supervisor {
       "Review each proposal independently with proposal_review. You see the decision, cost and rollback plan; never the CEO's reasoning.",
       ...batch.map((t) => `\n## ${t.id}\n${JSON.stringify(this.store.proposal(t.id)?.proposal, null, 2)}`),
     ].join("\n")
-    void this.startSession({ ticketId: "COO-REVIEW", role, cwd: this.root, prompt })
+    void this.startSession({ ticketId: "COO-REVIEW", role, cwd: this.root, prompt, job: "coo" })
   }
 
   private maybeInjectCanary(now: number) {
@@ -1328,7 +1337,7 @@ export class Supervisor {
       "",
       "Find the biggest recurring cause in the evidence above — something that cost tickets, attempts or money more than once. Open at most two tickets for the Improvement department with ticket_create (they start triaged): each names the org/protocol/skill/role file to change, the evidence it answers, and a measurable target (fewer rejections of kind X, fewer verify failures, lower cost per ticket). If the evidence shows nothing recurring, open nothing and say so in the report. Do not edit anything in this session.",
     ].filter((l) => l !== "").join("\n")
-    void this.startSession({ ticketId: "IMPROVEMENT-CYCLE", role, cwd: this.root, prompt, outputSchema: jsonSchema(SessionReport) })
+    void this.startSession({ ticketId: "IMPROVEMENT-CYCLE", role, cwd: this.root, prompt, outputSchema: jsonSchema(SessionReport), job: "improvement" })
   }
 
   private agreement(): string {
@@ -1548,7 +1557,7 @@ export class Supervisor {
   }
 
   /** The session gate (03-runtime §3): interrupts, budget share, slots. */
-  private admit(kind: RoleKind, department: string, active: ReadonlyArray<Interrupt>, now: number, ticket?: Ticket): { cap: number } | string {
+  private admit(kind: RoleKind, department: string, active: ReadonlyArray<Interrupt>, now: number, ticket?: Ticket, parent?: string): { cap: number } | string {
     const id = { agentId: "", dept: department, operator: false }
     const blocked = evaluateInterrupts(id, active)
     if (blocked) return blocked.detail
@@ -1557,6 +1566,9 @@ export class Supervisor {
     const verdict = quotaVerdict(readQuota(this.store, engineId), quotaPolicy(this.config), now)
     if (verdict.kind === "pause") return verdict.reason
     if (verdict.kind === "pace" && ticket && kind !== "verification" && this.config.projects.find((p) => p.id === ticket.project)?.class !== "core") return verdict.reason
+    // D98: the engine failed the last session for a reason that is not the work; nothing starts on it until its wait is over, then one session at a time
+    const wait = this.engineWait(engineId, now, parent)
+    if (wait) return wait.reason
     // D83: the Operator paused the ticket's project; what is running finishes, nothing new starts there
     if (ticket?.project && this.config.projects.find((p) => p.id === ticket.project)?.paused) return `project ${ticket.project} is paused by the Operator`
     const spender = this.spenderOf(kind, department)
@@ -1623,6 +1635,40 @@ export class Supervisor {
    * D94: a session ended without moving its ticket. With `runtime.retry_backoff` set, the next attempt waits that long,
    * doubled for each attempt already made; a ticket that ran out of attempts is blocked and waits for nobody.
    */
+  /** D98: why no session may start on this engine now — it is waiting out a fault, or one session is finding out whether it is over. */
+  private engineWait(engine: EngineId, now: number, parent?: string): { readonly reason: string; readonly until: number | null } | undefined {
+    const b = readBreaker(this.store, engine)
+    if (!tripped(b)) return undefined
+    // the session that is trying the engine may delegate: its juniors are part of the same try, not a second one beside it
+    const family = (id: string) => parent !== undefined && (id === parent || id.startsWith(`${parent}-j`))
+    return breakerVerdict(b, now, [...this.running.values()].some((r) => r.engine === engine && r.startedAt > b.struck_at && !family(r.sessionId)))
+  }
+
+  /**
+   * D98: what a session's end says about its engine. A fault starts (or lengthens) the wait on it, once per failure
+   * however many sessions it took down; a session that started after the last fault and got turns out of the engine ends the wait.
+   */
+  private noteEngine(engine: EngineId, fault: EngineFault | undefined, answered: boolean, startedAt: number, now: number) {
+    const prev = readBreaker(this.store, engine)
+    if (fault === undefined) {
+      const next = answered ? settle(prev, startedAt, now) : undefined
+      if (next === undefined) return
+      writeBreaker(this.store, next)
+      this.log(`${engine} answers again; sessions on it resume`)
+      void this.notifier.send("info", this.say(`${engine} answers again (${FAULT_LABEL[next.kind].en} for ${fmtReset(now, next.since)}); work on it resumes`, `${engine} 다시 응답함 (${FAULT_LABEL[next.kind].ko}, ${fmtReset(now, next.since)} 동안); 이 엔진의 작업을 재개합니다`))
+      return
+    }
+    const next = strike(prev, engine, fault, startedAt, now)
+    if (next === undefined) return
+    writeBreaker(this.store, next)
+    this.log(`${engine}: ${FAULT_LABEL[next.kind].en} (${next.detail}); sessions on it wait ${fmtReset(next.until, now)}${next.strikes ? `, failure ${next.strikes + 1} in a row` : ""}`)
+    if (next.strikes > 0) return // announced when it began
+    const fix = next.engine === "codex" ? "codex login" : "claude /login"
+    void this.notifier.send(needsOperator(next.kind) ? "critical" : "warning", needsOperator(next.kind)
+      ? this.say(`${engine}: ${FAULT_LABEL[next.kind].en} — ${next.detail}. Sessions on it wait and no ticket is charged an attempt, but this does not end by itself: ${next.kind === "auth" ? `log in again (${fix})` : "add credit or settle the account"}, then holdco engines resume ${engine}. Until then it is tried again every ${fmtReset(now + BREAKER.cap, now)} at most.`, `${engine}: ${FAULT_LABEL[next.kind].ko} — ${next.detail}. 이 엔진의 세션은 대기하고 티켓 시도 횟수는 차감되지 않지만, 저절로 풀리지 않습니다: ${next.kind === "auth" ? `다시 로그인(${fix})` : "크레딧을 충전하거나 계정 상태를 해결"}한 뒤 holdco engines resume ${engine} 를 실행하세요. 그 전에는 최대 ${fmtReset(now + BREAKER.cap, now)} 간격으로 다시 시도합니다.`)
+      : this.say(`${engine}: ${FAULT_LABEL[next.kind].en} — ${next.detail}. Sessions on it wait and no ticket is charged an attempt; it is tried again in ${fmtReset(next.until, now)}, and work resumes by itself when it answers.`, `${engine}: ${FAULT_LABEL[next.kind].ko} — ${next.detail}. 이 엔진의 세션은 대기하고 티켓 시도 횟수는 차감되지 않습니다. ${fmtReset(next.until, now)} 뒤 다시 시도하며, 응답하면 작업이 자동으로 재개됩니다.`))
+  }
+
   private backOff(ticketId: string, now: number) {
     const base = this.config.runtime.retry_backoff
     const t = this.store.ticket(ticketId)
@@ -1761,6 +1807,9 @@ export class Supervisor {
         this.store.transition(t.id, "ready_for_verification", "kernel", `nothing to do: ${rep.summary}`, now, { action: t.action ?? "code.branch" })
       } else if (o.status === "aborted") {
         this.store.transition(t.id, "triaged", "kernel", "aborted by interrupt", now)
+      } else if (o.fault) {
+        // D98: the engine could not serve the session; that says nothing about the ticket, so no attempt is counted. It starts again when the engine answers.
+        this.store.transition(t.id, "triaged", "kernel", `session could not run: ${FAULT_LABEL[o.fault.kind].en} (${o.fault.detail}); not counted as an attempt`, now)
       } else {
         this.store.transition(t.id, "triaged", "kernel", `session ended ${o.status}${o.error ? `: ${o.error}` : ""}${rep ? ` (${rep.status}: ${rep.summary})` : ""}`, now)
         this.store.bumpAttempts(t.id, this.config.runtime.max_attempts, "kernel", `session ${o.status}`, now)
@@ -1826,9 +1875,27 @@ export class Supervisor {
           const started = Date.now()
           const r = await runAsync(confine(argv), cwd, env, timeout, this.checkAbort.signal)
           if (this.stopping || !mine()) return // stop() killed it: the ticket stays ready for the next supervisor to verify afresh
-          const ok = r.status === 0 && !r.error
+          const result = checkResult(r)
+          const ok = result === "passed"
           const tail = (r.stdout + (r.stderr ? `\n${r.stderr}` : "")).trim().split("\n").slice(-40).join("\n").slice(-4000)
-          this.store.addCheckRun({ ticket_id: t.id, session_id: sessionId, at: this.now(), name, command: renderVerify(argv), passed: ok, exit_code: r.status ?? null, duration_ms: Date.now() - started, commit_sha: head, statement, overlaid, tail, sandbox: sandbox.kind ?? "none" })
+          this.store.addCheckRun({ ticket_id: t.id, session_id: sessionId, at: this.now(), name, command: renderVerify(argv), passed: ok, ran: result !== "not_run", exit_code: r.status ?? null, duration_ms: Date.now() - started, commit_sha: head, statement, overlaid, tail, sandbox: sandbox.kind ?? "none" })
+          if (result === "not_run") {
+            // D98: the command never reached an exit of its own. That is not the branch failing its check, so the ticket is not
+            // rejected and no attempt is counted: it is checked again, and after CHECK_NOT_RUN_LIMIT such runs on the same head it goes to whoever decides blocked tickets.
+            const end = this.now()
+            const what = name === "verify" ? "verify" : `check '${name}'`
+            const why = r.error ?? /killed[^\n]*/.exec(r.stderr)?.[0] ?? (r.status === null ? "it ended without an exit status" : `exit ${r.status}: ${tail.split("\n").at(-1) ?? ""}`)
+            const times = this.store.checkRuns(t.id).filter((c) => !c.ran && c.name === name && c.commit_sha === head).length
+            this.log(`${t.id}: ${what} could not run (${why}); ${times >= CHECK_NOT_RUN_LIMIT ? "blocked for a decision" : "it is checked again"}`)
+            if (times >= CHECK_NOT_RUN_LIMIT) {
+              this.store.transition(t.id, "blocked", "kernel", `${what} could not run ${times} times on this branch head: \`${renderVerify(argv)}\` — ${why}. Nothing is counted against the ticket: the kernel cannot tell a runner that fails from a branch that hangs or breaks its own check. If the runner is the cause, fix it (or raise the project's verify_timeout) and unblock the ticket to check again; if the branch is, send it back with that as the note.`, end)
+            } else {
+              this.store.transition(t.id, "ready_for_verification", "kernel", `${what} could not run: \`${renderVerify(argv)}\` — ${why}. Not a failed check and not counted as an attempt; it is checked again.`, end)
+              this.store.notBefore(t.id, end + CHECK_RETRY_MS)
+            }
+            giveUp()
+            return
+          }
           if (!ok) {
             const end = this.now()
             const what = name === "verify" ? "verify" : `check '${name}'`
@@ -1895,6 +1962,9 @@ export class Supervisor {
             this.store.transition(t.id, "rejected", role.role, v.summary, end)
             this.store.bumpAttempts(t.id, this.config.runtime.max_attempts, "kernel", "rejected by Verification", end)
           } else this.store.transition(t.id, "blocked", role.role, `cannot-score: ${v.summary}`, end)
+        } else if (o.fault) {
+          // D98: the judge's engine could not serve it; the branch is judged again when the engine answers, and nothing is counted against the ticket
+          this.store.transition(t.id, "ready_for_verification", "kernel", `verification could not run: ${FAULT_LABEL[o.fault.kind].en} (${o.fault.detail}); not counted as an attempt`, end)
         } else if (o.status !== "aborted") {
           this.store.transition(t.id, "ready_for_verification", "kernel", `verification session ended ${o.status} without a verdict`, end)
           this.store.bumpAttempts(t.id, this.config.runtime.max_attempts, "kernel", "verification failed", end)
@@ -1979,7 +2049,7 @@ export class Supervisor {
     return { spec, binding }
   }
 
-  async startSession(p: { ticketId: string; role: RoleDefinition; cwd: string; prompt: string; outputSchema?: Record<string, unknown>; cap?: number; projectRoot?: string; locked?: ReadonlyArray<string>; extra?: ReadonlyArray<[string, string]>; parent?: string; maxTurns?: number; org?: Org; spender?: string; replay?: boolean; onOutcome?: (o: Outcome) => void }): Promise<Outcome> {
+  async startSession(p: { ticketId: string; role: RoleDefinition; cwd: string; prompt: string; outputSchema?: Record<string, unknown>; cap?: number; projectRoot?: string; locked?: ReadonlyArray<string>; extra?: ReadonlyArray<[string, string]>; parent?: string; maxTurns?: number; org?: Org; spender?: string; replay?: boolean; /** D98: the scheduled job this session is; a fault makes the job due again. */ job?: string; onOutcome?: (o: Outcome) => void }): Promise<Outcome> {
     const sessionId = p.replay ? `rp-${p.ticketId}-${randomUUID().slice(0, 8)}` : p.parent ? `${p.parent}-j${this.store.delegationsForSession(p.parent)}` : `s-${p.ticketId}-${randomUUID().slice(0, 8)}`
     const cap = p.cap ?? this.config.budget.session_max_usd
     const org = p.org ?? (p.parent ? this.running.get(p.parent)?.org ?? this.org : this.org)
@@ -2004,6 +2074,9 @@ export class Supervisor {
       }
       if (abort.signal.aborted && outcome.status !== "aborted" && this.now() - now >= spec.limits.timeoutMs) outcome = { ...outcome, status: "timeout" }
       const end = this.now()
+      // D98: an error that is the engine's (limit, credit, login, outage) is named on the outcome, for whoever decides what the failure costs
+      const fault = faultOf(outcome)
+      if (fault && outcome.fault === undefined) outcome = { ...outcome, fault }
       this.store.endSession(sessionId, { ended_at: end, status: outcome.status, turns: outcome.turns, cost_usd: outcome.costUsd, cost_source: outcome.costSource, report: outcome.report ?? (outcome.error ? { error: outcome.error } : undefined), engine_session_id: outcome.engineSessionId })
       if (outcome.status === "error") this.log(`${sessionId} (${p.role.role}) ended with an error: ${outcome.error ?? "unknown"}`)
       const spender = this.spenderOf(p.role.kind, p.role.department)
@@ -2011,6 +2084,9 @@ export class Supervisor {
       writeFileSync(NodePath.join(spec.stateDir, "outcome.json"), JSON.stringify({ ...outcome, events: undefined }, null, 2))
       this.running.delete(sessionId)
       this.tools.unbind(sessionId)
+      this.noteEngine(spec.assignment.engine, fault, outcome.status === "success" || outcome.status === "max_turns" || outcome.status === "max_budget" || outcome.turns > 0, now, end)
+      // a cycle that the engine could not serve is due again as soon as the engine answers, not a cycle later
+      if (fault && p.job) { this.lastJob.delete(p.job); this.store.setMeta(`job:${p.job}`, "0") }
       try {
         p.onOutcome?.(outcome)
       } catch (e) {
@@ -2092,7 +2168,7 @@ export class Supervisor {
       reader ? "You are read-only. Put your findings in the return form." : `Work in ${cwd} on branch ${parentBranch}-${suffix}; commit there (your senior merges that branch).`,
       "End with the return form (protocols/return.schema.md) as your structured answer. Mark a criterion met only with evidence; list every assumption.",
     ].join("\n")
-    const gate = this.admit("junior_worker", binding.department, readControl(this.root), now)
+    const gate = this.admit("junior_worker", binding.department, readControl(this.root), now, undefined, binding.sessionId)
     if (typeof gate === "string") throw new Error(`cannot start a junior: ${gate}`)
     const cap = Math.min(brief.budget.max_spend_usd, gate.cap)
     const result = this.startSession({ ticketId: binding.ticketId, role: juniorRole, cwd, prompt, outputSchema: jsonSchema(Return), cap, maxTurns: brief.budget.max_turns, parent: binding.sessionId, ...(project ? { projectRoot: repo, locked: project.locked } : {}), extra: [] })

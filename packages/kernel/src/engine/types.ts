@@ -105,6 +105,19 @@ export interface TokenUsage {
   readonly outputTokens: number
 }
 
+/**
+ * D98: why a session ended without success when the cause is the engine's account or its provider, not the work.
+ * `limit`: the plan or the API refused for rate. `billing`: no credit, or the account is on hold. `auth`: the login is
+ * missing, expired or refused. `outage`: the provider is overloaded, failing or unreachable.
+ */
+export interface EngineFault {
+  readonly kind: "limit" | "billing" | "auth" | "outage"
+  /** The engine's own words, for the Operator. */
+  readonly detail: string
+  /** When the engine said the condition ends (a rate-limit reset), ms since the epoch. */
+  readonly resetsAt?: number
+}
+
 export interface Outcome {
   readonly status: "success" | "max_turns" | "max_budget" | "error" | "timeout" | "aborted"
   readonly finalText: string
@@ -117,6 +130,8 @@ export interface Outcome {
   readonly usage?: TokenUsage
   readonly engineSessionId?: string
   readonly error?: string
+  /** D98: set by an adapter that knows the cause; otherwise the kernel reads it from `error` (`faultOf`). Never on a success. */
+  readonly fault?: EngineFault
 }
 
 /** What an engine can guarantee natively. The kernel compensates for every `false`. */

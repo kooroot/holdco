@@ -55,6 +55,20 @@ The first four rows are automated: `probe()` in this package runs them, `test/co
 
 The bottom of the table is why the adapter never sets the SDK's `sandboxMode` (it passes `--sandbox`) or `networkAccessEnabled`, and never writes `sandbox_mode`.
 
+**What the client says when the provider cannot serve it (D98).** `codex exec --json` 0.174.0, Linux, against a local stand-in for the Responses API (`request_max_retries = 1`, `stream_max_retries = 1`). The last `error` event and `turn.failed` carry the same message; that message is what the kernel classifies:
+
+| The provider answers | The client's message | Fault |
+|---|---|---|
+| 401 | `unexpected status 401 Unauthorized: …` | `auth` |
+| 429 `rate_limit_exceeded` | `exceeded retry limit, last status: 429 Too Many Requests` | `limit` |
+| 429 `usage_limit_reached` | `You’ve hit your usage limit. Visit … to purchase more credits or try again later.` | `limit` |
+| 429 `insufficient_quota` | `Quota exceeded. Check your plan and billing details.` | `billing` |
+| 503 every time | `unexpected status 503 Service Unavailable: …` | `outage` |
+| the stream closes before `response.completed`, every time | `stream disconnected before completion: …` | `outage` |
+| 503 once, or the stream cut once, then a normal answer | an `error` event `Reconnecting... 1/1 (…)`, then `turn.completed`, exit 0 | none: the turn succeeded |
+
+The last row is a defect this found: the adapter kept the reconnect notice as the session's error and reported a completed turn as failed. A completed turn now clears it.
+
 ### 4. Still open
 
 | # | Item | Plan |
@@ -97,6 +111,8 @@ Sources: Codex hooks and permissions documentation (developers.openai.com/codex/
 ### 3. 확인한 것과 방법
 
 SDK에 들어 있는 Codex CLI 바이너리(처음에는 0.164.0, D97부터는 쓰고 있는 버전마다 probe가 다시 확인)로 Linux에서 모델 호출 없이 확인했습니다. 결과는 위 표와 같습니다. 0.164.0과 0.174.0 모두에서 `[features].multi_agent = false`만으로는 하위 에이전트 도구가 빠지지 않아 `[agents].enabled = false`를 함께 기록하고, 훅이 stderr 없이 exit 2로 끝나면 명령이 실행되므로 커널 훅은 항상 사유를 적습니다. 더 새 클라이언트는 `holdco engines update codex`(또는 설정 → 엔진)로 회사에 설치하며, 이 probe를 통과할 때만 유지됩니다. 차단해야 할 경로는 읽히지 않고, 작업 공간 밖 쓰기는 실패하고, 안쪽 쓰기는 됩니다. **`sandbox_mode`를 함께 쓰면 프로필이 조용히 무시되어 차단해야 할 파일이 읽혔고**, `none` 값은 설정 로드 자체가 실패했습니다. 이전 어댑터에 두 문제가 모두 있었고 지금은 고쳤습니다. 앞의 네 항목은 자동화되어 있습니다. 이 패키지의 `probe()`가 실행하고, CI의 `test/codex.live.test.ts`와 운영자 호스트의 `holdco doctor`가 에이전트 시작 전에 돌립니다.
+
+**제공자가 처리하지 못할 때 클라이언트가 하는 말 (D98).** `codex exec --json` 0.174.0을 Linux에서 Responses API 대역 서버에 붙여 측정했습니다. 표는 위 영문과 같습니다: 401은 `unexpected status 401 Unauthorized`(로그인), 429는 `exceeded retry limit, last status: 429 Too Many Requests`(한도), 사용 한도는 `You’ve hit your usage limit…`(한도), 쿼터 소진은 `Quota exceeded. Check your plan and billing details.`(크레딧), 503과 스트림 끊김은 `unexpected status 503…` / `stream disconnected before completion…`(장애). 한 번 끊겼다가 정상 응답이 오면 `Reconnecting... 1/1 (…)`이라는 `error` 이벤트 뒤에 `turn.completed`가 오고 종료 코드는 0입니다 — 어댑터가 이 알림을 세션 오류로 남겨 완료된 턴을 실패로 보고하던 결함을 여기서 찾아 고쳤습니다.
 
 ### 4. 아직 열린 것
 

@@ -25,6 +25,7 @@ import { dashboardToken, startDashboard } from "../dashboard/server.ts"
 import { discoverChatId, TelegramBridge, telegramConfig } from "../supervisor/telegram.ts"
 import { envFilePath } from "./env.ts"
 import { quotaPolicy, quotaVerdict, readQuota, renderQuota, writeQuota } from "../supervisor/quota.ts"
+import { clearBreaker, readBreaker, renderBreaker, tripped } from "../supervisor/breaker.ts"
 import { progressLines } from "../supervisor/roadmap.ts"
 import { addProject, openTicketsFor, parseVerify, PROJECT_CLASSES, type ProjectClass, ProjectError, removeProject, renderVerify, setProject } from "../config/projects.ts"
 import type { Level } from "../schema/interrupts.ts"
@@ -323,6 +324,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       const monthAgo = now - 30 * 86_400_000
       console.log(`spend (30d): $${store.spentAll(monthAgo).toFixed(2)}${budgetMode(config) === "advisory" ? " (API-rate equivalent; the plan limits are the cap)" : ` of $${config.budget.monthly_usd}`} — ${store.spentByDepartment(monthAgo).map((d) => `${d.department} $${d.usd.toFixed(2)}`).join(", ") || "nothing"}`)
       for (const id of Object.keys(config.engines) as Array<EngineId>) { const q = readQuota(store, id); if (q) { const v = quotaVerdict(q, quotaPolicy(config), now); console.log(`limits: ${renderQuota(q, now)}${v.kind === "ok" ? "" : ` — ${v.reason}`}`) } }
+      for (const id of Object.keys(config.engines) as Array<EngineId>) { const b = readBreaker(store, id); if (tripped(b)) console.log(`waiting: ${renderBreaker(b, now)} (holdco engines resume ${id} tries at once)`) } // D98
       const open = store.openSessions()
       console.log(`sessions running: ${open.length}${open.length ? ` (${open.map((s) => `${s.role}@${s.ticket_id}`).join(", ")})` : ""}`)
       const tickets = store.allTickets().filter((t) => !["done", "declined", "rolled_back"].includes(t.state))
@@ -747,7 +749,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       return true
     }
     case "engines": {
-      // [show] | check | update [claude|codex|all] [--to <version>] | revert <id> | verify <id>
+      // [show] | check | update [claude|codex|all] [--to <version>] | revert <id> | verify <id> | resume <id>
       // The client (SDK and the CLI it bundles) each engine's sessions run on: engine/client.ts.
       const config = loadConfig(dir)
       const ids = Object.keys(config.engines) as Array<EngineId>
@@ -765,6 +767,9 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           console.log(`${id.padEnd(7)} ${c.package} ${c.version ?? "—"}  (${where})${newer ? `   → ${newer} available: holdco engines update ${id}` : latest?.latest[id] ? "   up to date" : ""}${latest?.errors[id] ? `   (check failed: ${latest.errors[id]})` : ""}`)
         }
         console.log(latest ? `checked ${new Date(latest.checked_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : "not checked yet: holdco engines check")
+        // D98: an engine that is failing sessions for a reason that is not the work
+        const store = Store.open(dir)
+        try { for (const id of ids) { const b = readBreaker(store, id); if (tripped(b)) console.log(`waiting: ${renderBreaker(b, now)} — holdco engines resume ${id} tries at once`) } } finally { store.close() }
       }
       if (sub === undefined || sub === "show") show()
       else if (sub === "check") show(await checkLatest(dir, ids, now))
@@ -788,6 +793,17 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         const id = args.positional[2]
         if (id === undefined) throw new OperatorError("usage: holdco engines revert <claude|codex>")
         try { console.log(revertClient(dir, pick(id)[0] as EngineId).note) } catch (e) { throw e instanceof ClientError ? new OperatorError(e.message) : e }
+      } else if (sub === "resume") {
+        // D98: what stopped the engine is fixed (logged in again, credit added): do not wait out the rest
+        const id = args.positional[2]
+        if (id === undefined) throw new OperatorError("usage: holdco engines resume <claude|codex>")
+        const engine = pick(id)[0] as EngineId
+        const store = Store.open(dir)
+        try {
+          const b = readBreaker(store, engine)
+          clearBreaker(store, engine)
+          console.log(tripped(b) ? `${engine}: was waiting (${renderBreaker(b, now)}); sessions on it start again at the next tick` : `${engine} was not waiting`)
+        } finally { store.close() }
       } else if (sub === "verify") {
         // the adapter's probe on the client this company runs; one line per check, exit 1 when any fails
         const id = pick(args.positional[2])[0] as EngineId
@@ -809,7 +825,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           rmSync(scratch, { recursive: true, force: true })
         }
         if (bad > 0) throw new OperatorError(`${bad} check${bad === 1 ? "" : "s"} failed on this client`)
-      } else throw new OperatorError("usage: holdco engines [show] | check | update [claude|codex|all] [--to <version>] | revert <claude|codex> | verify <claude|codex>")
+      } else throw new OperatorError("usage: holdco engines [show] | check | update [claude|codex|all] [--to <version>] | revert <claude|codex> | verify <claude|codex> | resume <claude|codex>")
       return true
     }
     case "service": {

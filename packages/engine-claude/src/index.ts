@@ -3,7 +3,7 @@
  * Live runs need ANTHROPIC_API_KEY (or the engine's configured auth_env) and are exercised by the
  * M3 smoke test; the option mapping and result mapping are unit-tested here.
  */
-import type { Options, SDKMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk"
+import type { Options, SDKAssistantMessageError, SDKMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk"
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import type { Engine, EngineCapabilities, EngineQuota, EngineQuotaWindow, Outcome, ProbeContext, ProbeResult, SessionEvent, SessionSpec, TranslateRequest, TranslateResult, AskRequest, AskResult } from "@holdco/kernel/engine"
@@ -40,6 +40,9 @@ const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal
 
   let sessionId: string | undefined
   let result: SDKResultMessage | undefined
+  // D98: why the API refused, as the SDK names it — the last top-level assistant message decides (a later good reply clears it)
+  let apiError: SDKAssistantMessageError | undefined
+  let resetsAt: number | undefined
   try {
     const pending = new Map<string, { name: string; input: unknown }>() // tool_use id → call, until its result arrives
     for await (const msg of (await loadQuery())({ prompt: spec.prompt, options: toClaudeOptions(spec, controller, onEvent) })) {
@@ -49,8 +52,13 @@ const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal
         onEvent({ kind: "started", engineSessionId: sessionId })
       }
       if (msg.type === "assistant" || msg.type === "user") for (const e of translate(msg, pending)) onEvent(e)
+      if (msg.type === "assistant" && msg.parent_tool_use_id === null) apiError = msg.error
       if (msg.type === "result") result = msg
-      if (msg.type === "rate_limit_event") { const q = quotaEvent(msg.rate_limit_info); if (q) onEvent(q) }
+      if (msg.type === "rate_limit_event") {
+        const q = quotaEvent(msg.rate_limit_info)
+        if (q) onEvent(q)
+        if (q?.kind === "quota" && q.status === "rejected" && q.resetsAt !== null) resetsAt = q.resetsAt
+      }
     }
   } catch (e) {
     if (signal.aborted) return aborted(sessionId)
@@ -58,7 +66,7 @@ const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal
     return { status: "error", finalText: "", costUsd: 0, costSource: "engine", turns: 0, error: String(e), ...(sessionId ? { engineSessionId: sessionId } : {}) }
   }
   if (result === undefined) return signal.aborted ? aborted(sessionId) : { status: "error", finalText: "", costUsd: 0, costSource: "engine", turns: 0, error: "no result message" }
-  return fromResult(result, sessionId)
+  return fromResult(result, sessionId, { apiError, resetsAt })
 }
 
 /** D72: a rate_limit_event → one quota window; the CLI reports utilization as a fraction, the endpoint as percent. */

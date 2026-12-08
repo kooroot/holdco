@@ -39,6 +39,9 @@ export class CodexRunState {
       case "turn.completed":
         this.turns++
         this.usage = ev.usage
+        // D98: the client reports each reconnect as an `error` event ("Reconnecting... 1/5 (stream disconnected …)") and then
+        // carries on; a turn that completed after one did not fail. A turn that does fail ends in `turn.failed`, after this.
+        this.error = undefined
         break
       case "turn.failed":
         this.error = ev.error.message

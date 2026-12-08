@@ -171,6 +171,61 @@ export const MUTATIONS: ReadonlyArray<Mutation> = [
     find: "  const created = isRepo ? undefined : createRepository(abs)\n", replace: "",
     test: PROJECTS_TEST, match: "a missing path: the directory, a README, git init",
   },
+  {
+    name: "fault: a session the provider refused is charged to the ticket", decision: "D98", file: SUPERVISOR,
+    find: "      } else if (o.fault) {\n        // D98: the engine could not serve the session;", replace: "      } else if (false) {\n        // D98: the engine could not serve the session;",
+    test: SUPERVISOR_TEST, match: "a rate-limited session is not an attempt",
+  },
+  {
+    name: "fault: sessions keep starting on an engine that is waiting", decision: "D98", file: SUPERVISOR,
+    find: "    if (wait) return wait.reason\n", replace: "",
+    test: SUPERVISOR_TEST, match: "a rate-limited session is not an attempt",
+  },
+  {
+    name: "fault: sessions that failed together count as one failure each", decision: "D98", file: "packages/kernel/src/supervisor/breaker.ts",
+    find: "  if (tripped(prev) && startedAt <= prev.struck_at) return undefined\n", replace: "",
+    test: SUPERVISOR_TEST, match: "a rate-limited session is not an attempt",
+  },
+  {
+    name: "fault: a judge the provider refused is an attempt", decision: "D98", file: SUPERVISOR,
+    find: "        } else if (o.fault) {\n          // D98: the judge's engine", replace: "        } else if (false) {\n          // D98: the judge's engine",
+    test: SUPERVISOR_TEST, match: "a judge the provider did not serve",
+  },
+  {
+    name: "fault: a cycle the provider refused waits a whole cycle", decision: "D98", file: SUPERVISOR,
+    find: "if (fault && p.job) {", replace: "if (false && p.job) {",
+    test: SUPERVISOR_TEST, match: "a CEO cycle the provider did not serve",
+  },
+  {
+    name: "fault: a cycle is started into an engine that is waiting", decision: "D98", file: SUPERVISOR,
+    find: '!held("ceo") && ', replace: "",
+    test: SUPERVISOR_TEST, match: "a CEO cycle the provider did not serve",
+  },
+  {
+    name: "fault: the session's own error is read as the engine's", decision: "D98", file: "packages/kernel/src/engine/fault.ts",
+    find: "  const hit = RULES.find(([, re]) => re.test(text))", replace: "  const hit = RULES.find(([, re]) => re.test(text)) ?? RULES[3]",
+    test: SUPERVISOR_TEST, match: "the session's own failure is still an attempt",
+  },
+  {
+    name: "check: a command killed at its deadline is a failed check", decision: "D98", file: "packages/kernel/src/supervisor/executors.ts",
+    find: '  if (r.error !== undefined || r.status === null) return "not_run"', replace: '  if (r.error !== undefined || r.status === null) return "failed"',
+    test: SUPERVISOR_TEST, match: "a verify command killed at its deadline",
+  },
+  {
+    name: "check: a check that cannot run is run again without end", decision: "D98", file: SUPERVISOR,
+    find: "            if (times >= CHECK_NOT_RUN_LIMIT) {", replace: "            if (false) {",
+    test: SUPERVISOR_TEST, match: "a verify command killed at its deadline",
+  },
+  {
+    name: "claude: a turn that ended in an API error is a finished session", decision: "D98", file: "packages/engine-claude/src/outcome.ts",
+    find: 'if (msg.subtype === "success" && !msg.is_error) {', replace: 'if (msg.subtype === "success") {',
+    test: "packages/engine-claude/test/claude.test.ts", match: "a success result that carries an API error",
+  },
+  {
+    name: "codex: a reconnect notice fails the turn that completed after it", decision: "D98", file: "packages/engine-codex/src/outcome.ts",
+    find: "        this.error = undefined\n", replace: "",
+    test: "packages/engine-codex/test/codex.test.ts", match: "a reconnect notice is not a failure",
+  },
 ]
 
 type Outcome = "CAUGHT" | "ESCAPED" | "STALE" | "SKIPPED"

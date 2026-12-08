@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { Engine, EngineCapabilities, EngineQuota, EngineQuotaWindow, Outcome, ProbeContext, ProbeResult, SessionEvent, SessionSpec, TranslateRequest, TranslateResult, AskRequest, AskResult } from "@holdco/kernel/engine"
-import { packageVersion } from "@holdco/kernel/engine"
+import { classifyFault, packageVersion } from "@holdco/kernel/engine"
 import { clientFeatures, type CodexBinary, resolveCodexBinary, SDK_PACKAGE, sdkEntry, useCompany } from "./binary.ts"
 import { hookWasAsked, mockTurn, offeredTools, probeHook } from "./mock.ts"
 import { type CodexPlan, toCodexOptions } from "./options.ts"
@@ -85,7 +85,9 @@ const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal
       const seen = state.outcome(spec.price, false, false)
       const message = [String(e).trim(), seen.error].filter((m) => m && m.length > 0).join("\n") + `\n(rerun by hand: CODEX_HOME=${plan.home} ${plan.home}/bin/codex exec --skip-git-repo-check -m ${spec.assignment.model} "say hi")`
       onEvent({ kind: "error", message })
-      return { ...seen, status: "error", error: message }
+      // D98: the cause is in the client's own last error event, not in the SDK's wrapper around its exit code
+      const fault = classifyFault(seen.error)
+      return { ...seen, status: "error", error: message, ...(fault ? { fault } : {}) }
     }
   } finally {
     clearTimeout(timer)

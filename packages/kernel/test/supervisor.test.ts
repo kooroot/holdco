@@ -1861,6 +1861,222 @@ describe("the kernel's checks are confined where the host can (D96)", () => {
   })
 })
 
+describe("an engine that cannot serve sessions is waited on, and its failures are not charged to tickets (D98)", () => {
+  const open = (store: Store, now: number, title = "x") => store.createTicket({ department: "engineering", title, goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now }).id
+  const work: Script = async ({ spec, call, git: g }) => {
+    writeFileSync(NodePath.join(spec.cwd, "f.md"), "x\n")
+    g("add", "-A"); g("commit", "-qm", "work")
+    const t = (await call("ticket_get", { id: spec.ticketId })) as { branch: string }
+    await call("ticket_update", { state: "ready_for_verification", note: "done", branch: t.branch, action: "code.merge.app" })
+    return { report: { ticket: spec.ticketId, status: "ready", summary: "ok", branch: t.branch, action: "code.merge.app", changed_paths: ["f.md"], assumptions: [], opened_tickets: [] } }
+  }
+  const breaker = async (store: Store) => (await import("../src/supervisor/breaker.ts")).readBreaker(store, "claude")
+  /** No executive: any session that ends well reopens the engine, and a CEO cycle in the same tick would be that session. */
+  const alone = (name: string) => { const c = company(name); (c.config.modules as { executive: string }).executive = "none"; return c }
+
+  test("a rate-limited session is not an attempt; nothing starts on the engine during the wait, then one session tries, and work resumes when it ends well", async () => {
+    const c = alone("fault-limit")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let limited = true
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: async (ctx) => { if (limited) throw new Error("exceeded retry limit, last status: 429 Too Many Requests"); return work(ctx) } })
+    const { sup, store, sent } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const a = open(store, clock.now, "first")
+    const b = open(store, clock.now, "second")
+    const tries = () => engine.runs.filter((r) => r.role.kind === "senior").length
+    await cycle(sup, clock, 1) // both tickets start, and the provider refuses both
+    const t0 = clock.now
+    expect(tries()).toBe(2)
+    for (const id of [a, b]) {
+      expect(store.ticket(id)).toMatchObject({ state: "triaged", attempts: 0, not_before: null })
+      expect(store.events(id).at(-1)?.note).toContain("session could not run: rate limited (Error: exceeded retry limit, last status: 429 Too Many Requests); not counted as an attempt")
+    }
+    // two sessions failed together: one failure of the engine, one alert, one minute
+    expect(await breaker(store)).toMatchObject({ kind: "limit", strikes: 0, since: t0, until: t0 + 60_000 })
+    expect(sent.filter((m) => m.includes("claude: rate limited")).length).toBe(1)
+    expect(sent.find((m) => m.includes("claude: rate limited"))).toStartWith("warning:")
+    clock.now += 30_000
+    await sup.tick(); await sup.drain()
+    expect(tries()).toBe(2) // inside the wait: nothing starts
+    const { snapshot } = await import("../src/dashboard/api.ts")
+    const snap = snapshot({ root: c.dir, config: () => c.config, store, now: () => clock.now, supervisor: sup, saveConfig: () => {} })
+    expect(snap.waiting.find((w) => w.ticket_id === a)).toMatchObject({ on: "engine_limit", eta: t0 + 60_000, detail: "claude" })
+    expect(snap.engine_clients.rows.find((r) => r.engine === "claude")?.fault).toMatchObject({ kind: "limit", until: t0 + 60_000, strikes: 0 })
+    clock.now += 30_000
+    await sup.tick(); await sup.drain()
+    expect(tries()).toBe(3) // the wait is over: one session tries, the other ticket waits for how it ends
+    expect(await breaker(store)).toMatchObject({ strikes: 1, since: t0, until: clock.now + 120_000 }) // refused again: twice as long
+    expect(sent.filter((m) => m.includes("claude: rate limited")).length).toBe(1) // announced when it began, not at every try
+    limited = false
+    await cycle(sup, clock, 1)
+    expect(tries()).toBe(3)
+    await cycle(sup, clock, 1) // two minutes later the try is served
+    expect(tries()).toBe(4)
+    expect((await breaker(store))?.cleared_at).toBe(clock.now)
+    expect(sent.some((m) => m.startsWith("info:") && m.includes("claude answers again"))).toBe(true)
+    await cycle(sup, clock, 6) // and everything that waited runs
+    expect(tries()).toBe(5)
+    for (const id of [a, b]) {
+      expect(store.ticket(id)?.attempts).toBe(0)
+      expect(store.events(id).some((e) => e.to_state === "ready_for_verification")).toBe(true)
+    }
+    await sup.stop()
+  })
+
+  test("the session's own failure is still an attempt, and says nothing about the engine", async () => {
+    const c = company("fault-own")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: async () => { throw new Error("boom") } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 2)
+    expect(store.ticket(id)?.attempts).toBe(1)
+    expect(await breaker(store)).toBeUndefined()
+    await sup.stop()
+  })
+
+  test("a judge the provider did not serve leaves the ticket ready and uncounted; it is judged when the engine answers", async () => {
+    const c = alone("fault-judge")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let down = true
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: work, verification: async (ctx) => { if (down) throw new Error("unexpected status 503 Service Unavailable: The server is overloaded"); return DEFAULT_SCRIPTS["verification"]!(ctx) } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 2) // the senior's work, then the judge
+    expect(engine.runs.filter((r) => r.role.kind === "verification").length).toBe(1)
+    expect(store.ticket(id)).toMatchObject({ state: "ready_for_verification", attempts: 0 })
+    expect(store.events(id).at(-1)?.note).toContain("verification could not run: the provider is not answering")
+    expect(await breaker(store)).toMatchObject({ kind: "outage" })
+    down = false
+    await cycle(sup, clock, 4)
+    expect(store.events(id).some((e) => e.to_state === "verified")).toBe(true)
+    expect(store.ticket(id)?.attempts).toBe(0)
+    await sup.stop()
+  })
+
+  test("a refused login is announced as critical, with what to do; once fixed, a resume starts sessions without waiting out the rest", async () => {
+    const c = alone("fault-auth")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let loggedIn = false
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: async (ctx) => { if (!loggedIn) throw new Error("Invalid API key · Please run /login"); return work(ctx) } })
+    const { sup, store, sent } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    const tries = () => engine.runs.filter((r) => r.role.kind === "senior").length
+    await cycle(sup, clock, 2) // refused, and refused again when it is tried a minute later: the wait is two minutes now
+    await cycle(sup, clock, 1)
+    expect(tries()).toBe(2)
+    expect(store.ticket(id)?.attempts).toBe(0)
+    const alert = sent.filter((m) => m.includes("the login was refused"))
+    expect(alert.length).toBe(1)
+    expect(alert[0]).toStartWith("critical:")
+    expect(alert[0]).toContain("claude /login")
+    expect(alert[0]).toContain("holdco engines resume claude")
+    loggedIn = true
+    const { act } = await import("../src/dashboard/api.ts")
+    const r = await act({ root: c.dir, config: () => c.config, store, now: () => clock.now, supervisor: sup, saveConfig: () => {} }, { kind: "engine_resume", engine: "claude" })
+    expect(r).toMatchObject({ ok: true, note: "claude: sessions start again at the next tick" })
+    clock.now += 5_000
+    await sup.tick(); await sup.drain()
+    expect(tries()).toBe(3) // well inside what would have been the wait
+    expect(store.events(id).some((e) => e.to_state === "ready_for_verification")).toBe(true)
+    await sup.stop()
+  })
+
+  test("a CEO cycle the provider did not serve is due again as soon as the engine may be tried, not a cycle later", async () => {
+    const c = company("fault-ceo", (raw) => { ((raw["policy"] as Record<string, Record<string, unknown>>)["executive"] as Record<string, unknown>)["ceo_cycle"] = "24h" })
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let down = true
+    let cycles = 0
+    const engine = new FakeEngine({ ceo: async ({ spec }) => { if (!spec.prompt.startsWith("# CEO cycle")) return {}; cycles++; if (down) throw new Error("API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"); return { report: { triage: [], proposals: [], opened_tickets: [], narrative: "ok" } } } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    store.createTicket({ department: "engineering", title: "x", goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", now: clock.now }) // new: only the CEO can move it
+    await cycle(sup, clock, 1)
+    expect(cycles).toBe(1)
+    expect(await breaker(store)).toMatchObject({ kind: "outage", strikes: 0 })
+    clock.now += 20_000
+    await sup.tick(); await sup.drain()
+    expect(cycles).toBe(1) // not started into an engine that is waiting
+    down = false
+    await cycle(sup, clock, 1)
+    expect(cycles).toBe(2)
+    expect((await breaker(store))?.cleared_at).toBe(clock.now)
+    await sup.stop()
+  })
+})
+
+describe("a check that could not run is not a failed check (D98)", () => {
+  const open = (store: Store, now: number) => store.createTicket({ department: "engineering", title: "x", goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now }).id
+  const work: Script = async ({ spec, call, git: g }) => {
+    writeFileSync(NodePath.join(spec.cwd, "f.md"), "x\n")
+    g("add", "-A"); g("commit", "-qm", "work")
+    const t = (await call("ticket_get", { id: spec.ticketId })) as { branch: string }
+    await call("ticket_update", { state: "ready_for_verification", note: "done", branch: t.branch, action: "code.merge.app" })
+    return { report: { ticket: spec.ticketId, status: "ready", summary: "ok", branch: t.branch, action: "code.merge.app", changed_paths: ["f.md"], assumptions: [], opened_tickets: [] } }
+  }
+  const project = (raw: Record<string, unknown>) => (raw["projects"] as Array<Record<string, unknown>>)[0]!
+  const unconfined = (raw: Record<string, unknown>) => { (raw["runtime"] as Record<string, unknown>)["check_sandbox"] = "off" }
+
+  test("a verify command killed at its deadline is run again; twice on the same head, the ticket is blocked for a decision — never rejected, never an attempt", async () => {
+    const c = company("check-timeout", (raw) => { unconfined(raw); project(raw)["verify"] = ["sh", "-c", "echo started; sleep 30"]; project(raw)["verify_timeout"] = "1s" })
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: work })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 3)
+    const first = store.checkRuns(id)
+    expect(first.map((r) => [r.name, r.passed, r.ran, r.exit_code])).toEqual([["verify", false, false, null]])
+    const after = store.ticket(id)!
+    expect(after).toMatchObject({ state: "ready_for_verification", attempts: 0 })
+    expect(after.not_before).toBeGreaterThan(clock.now - 60_000)
+    expect(store.events(id).at(-1)?.note).toContain("verify could not run: `echo started; sleep 30` — killed after 1000 ms. Not a failed check and not counted as an attempt")
+    await cycle(sup, clock, 3)
+    expect(store.checkRuns(id).map((r) => r.ran)).toEqual([false, false])
+    const t = store.ticket(id)!
+    expect(t).toMatchObject({ state: "blocked", attempts: 0 })
+    expect(t.note).toContain("verify could not run 2 times on this branch head")
+    expect(t.note).toContain("verify_timeout")
+    expect(store.events(id).some((e) => e.to_state === "rejected")).toBe(false)
+    expect(engine.runs.some((r) => r.role.kind === "verification")).toBe(false) // no judge for a branch that was not checked
+    expect(engine.runs.filter((r) => r.role.kind === "senior").length).toBe(1) // and the senior was not sent back to fix a runner
+    await sup.stop()
+  }, 30_000)
+
+  test("a runner that fails once and then works: the second run is the check, and the judge gets its pass", async () => {
+    const mark = NodePath.join(base, "check-flaky-marker")
+    const c = company("check-flaky", (raw) => { unconfined(raw); project(raw)["verify"] = ["sh", "-c", `if [ -f '${mark}' ]; then test -f f.md; else touch '${mark}'; exit 127; fi`] })
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: work })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 8)
+    expect(store.checkRuns(id).map((r) => [r.ran, r.passed, r.exit_code])).toEqual([[false, false, 127], [true, true, 0]])
+    expect(store.events(id).some((e) => e.to_state === "verified")).toBe(true)
+    expect(store.ticket(id)?.attempts).toBe(0)
+    expect(engine.runs.find((r) => r.role.kind === "verification")?.prompt).toContain("ci-green: PASSED by the kernel")
+    await sup.stop()
+  })
+
+  test("a command that ran and exited non-zero is still a rejection and an attempt", async () => {
+    const c = company("check-red", (raw) => { unconfined(raw); project(raw)["verify"] = ["sh", "-c", "echo 1 test failed; exit 1"] })
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: work })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    await cycle(sup, clock, 3)
+    expect(store.checkRuns(id)[0]).toMatchObject({ ran: true, passed: false, exit_code: 1 })
+    expect(store.events(id).some((e) => e.to_state === "rejected" && e.note?.includes("verify failed"))).toBe(true)
+    expect(store.ticket(id)?.attempts).toBeGreaterThanOrEqual(1)
+    await sup.stop()
+  })
+})
+
 describe("tool server", () => {
   test("rejects a bad token and unknown sessions", async () => {
     const c = company("auth")

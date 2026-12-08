@@ -11,7 +11,7 @@
  *   holdco telegram [setup]               Pair the Telegram bot with your chat; run the bridge without the supervisor
  *   holdco build-hook [--dir d]            Compile the enforcement hook into <dir>/.claude/hooks/
  *   holdco config check <company.yaml>     Validate a configuration, including composition rules
- *   holdco engines [--dir d]               What each configured engine guarantees, and what the kernel compensates
+ *   holdco engines [show|check|update|revert|verify|resume] [--dir d]  What each engine guarantees; the client it runs on; an engine that is waiting out a fault
  *   holdco validate brief|return <file> [--brief f]
  *   holdco presets                          List presets
  *   holdco schemas emit|check               Generated JSON Schemas (kernel development)
