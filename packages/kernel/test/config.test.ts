@@ -1,11 +1,13 @@
 /** company.yaml: every preset assembles; every composition rule and kernel floor rejects what it should. */
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
 import { assignmentFor, CompanyConfig, durationMs, MAX_TIMER_MS, timerMs } from "../src/config/company.ts"
 import { effectiveTier, UnknownAction } from "../src/policy/tiers.ts"
 import { assemble } from "../src/scaffold/assemble.ts"
 import { loadPreset, presetNames } from "../src/scaffold/templates.ts"
-import { defaultRoles, formatAssignment, parseAssignment } from "../src/config/models.ts"
+import { CODEX_MIN_CLIENT, codexClientGap, codexModels, defaultRoles, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, parseAssignment, versionAtLeast, withTablePrice } from "../src/config/models.ts"
 
 const STRICT = { errors: "all", onExcessProperty: "error" } as const
 const build = (preset: string): any => {
@@ -122,4 +124,39 @@ describe("model defaults are the single source of truth", () => {
     }
   })
   test("engine:model:effort round-trips", () => expect(formatAssignment(parseAssignment("codex:gpt-6.1-sol:high"))).toBe("codex:gpt-6.1-sol:high"))
+})
+
+describe("the Codex model table is what the kernel offers", () => {
+  const engines = { claude: {}, codex: { auth: "subscription" as const, prices: { "gpt-6-astra": { input_per_mtok: 9, cached_input_per_mtok: 1, output_per_mtok: 45 }, "my-own": { input_per_mtok: 1, cached_input_per_mtok: 1, output_per_mtok: 1 } } } } as unknown as CompanyConfig["engines"]
+  test("a model in the table is offered without a price in company.yaml, after the ones the company prices", () => {
+    expect(codexModels(engines.codex!.prices)).toEqual(["gpt-6-astra", "my-own", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"])
+  })
+  test("choosing a table model copies its price in; a price the company set is kept; an unknown model gets none", () => {
+    expect(withTablePrice(engines, { engine: "codex", model: "gpt-6.2-sol" }).codex!.prices["gpt-6.2-sol"]).toEqual(EXAMPLE_PRICES["gpt-6.2-sol"])
+    expect(withTablePrice(engines, { engine: "codex", model: "gpt-6-astra" })).toBe(engines)
+    expect(withTablePrice(engines, { engine: "codex", model: "gpt-9" })).toBe(engines)
+    expect(withTablePrice(engines, { engine: "claude", model: "gpt-6.2-sol" })).toBe(engines)
+  })
+  test("a model is refused only when the installed client is known and older than the model needs", () => {
+    expect(codexClientGap("gpt-6.2-sol", "0.164.0")).toContain("needs Codex client 0.166.0 or later; this company has 0.164.0")
+    expect(codexClientGap("gpt-6.2-astra", "0.165.9")).toBeDefined()
+    expect(codexClientGap("gpt-6.2-sol", "0.166.0")).toBeUndefined()
+    expect(codexClientGap("gpt-6.2-sol", "0.174.0")).toBeUndefined()
+    expect(codexClientGap("gpt-6.2-sol", undefined)).toBeUndefined()
+    expect(codexClientGap("gpt-6.1-sol", "0.164.0")).toBeUndefined()
+  })
+  test("versions compare by number, not by text", () => {
+    expect(versionAtLeast("0.1000.0", "0.166.0")).toBe(true)
+    expect(versionAtLeast("0.99.0", "0.166.0")).toBe(false)
+    expect(versionAtLeast("0.166.0-alpha.3", "0.166.0")).toBe(true)
+    expect(versionAtLeast("1.0", "0.166.0")).toBe(true)
+  })
+  test("every default runs on the client the kernel is built against, and every model with a client floor has a price", () => {
+    const built = (JSON.parse(readFileSync(NodePath.join(import.meta.dir, "..", "..", "engine-codex", "package.json"), "utf8")) as { dependencies: Record<string, string> }).dependencies["@openai/codex-sdk"] as string
+    for (const a of Object.values(MODEL_DEFAULTS.codex)) {
+      expect(codexClientGap(a.model, built)).toBeUndefined()
+      expect(EXAMPLE_PRICES[a.model as keyof typeof EXAMPLE_PRICES]).toBeDefined()
+    }
+    for (const m of Object.keys(CODEX_MIN_CLIENT)) expect(EXAMPLE_PRICES[m as keyof typeof EXAMPLE_PRICES]).toBeDefined()
+  })
 })

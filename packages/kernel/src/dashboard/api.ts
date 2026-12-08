@@ -10,7 +10,8 @@ import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
 import { assignmentFor, CompanyConfig, type RoleKind, ROLE_KINDS, type Tier } from "../config/company.ts"
 import { budgetMode, durationMs } from "../config/company.ts"
-import { formatAssignment, parseAssignment } from "../config/models.ts"
+import { codexClientGap, codexModels, formatAssignment, parseAssignment, withTablePrice } from "../config/models.ts"
+import { codexClientVersion } from "../engine/codex-client.ts"
 import { addProject, openTicketsFor, parseVerify, type ProjectClass, ProjectError, removeProject, renderVerify, setProject, setShares } from "../config/projects.ts"
 import { graduationCheck } from "../policy/graduation.ts"
 import type { Level } from "../schema/interrupts.ts"
@@ -41,6 +42,8 @@ export interface DashboardContext {
   readonly saveConfig: (config: CompanyConfig, message: string) => void
   /** D82: who answers the Operator's chat. Defaults to the supervisor; tests pass their own. */
   readonly assistant?: Assistant
+  /** The Codex client version this company runs; read from its node_modules when not given. */
+  readonly codexClient?: () => string | undefined
 }
 
 export interface Assistant {
@@ -78,6 +81,14 @@ const monthStart = (config: CompanyConfig, now: number): number => {
   const local = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"))
   const offset = Math.round((local - now) / 900_000) * 900_000
   return Date.UTC(get("year"), get("month") - 1, 1) - offset
+}
+
+/** The Codex client this company runs, read once per company directory (a new install needs a restart anyway). */
+const clients = new Map<string, string | undefined>()
+const clientOf = (ctx: DashboardContext): string | undefined => {
+  if (ctx.codexClient) return ctx.codexClient()
+  if (!clients.has(ctx.root)) clients.set(ctx.root, codexClientVersion(ctx.root))
+  return clients.get(ctx.root)
 }
 
 const projectRepo = (ctx: DashboardContext, t: Pick<Ticket, "project">): string => {
@@ -208,7 +219,9 @@ export const snapshot = (ctx: DashboardContext) => {
     roles: Object.fromEntries(ROLE_KINDS.filter((k) => config.roles[k]).map((k) => [k, formatAssignment(config.roles[k]!)])),
     by_department: Object.fromEntries(Object.entries(config.roles.by_department ?? {}).map(([d, a]) => [d, formatAssignment(a)])),
     engines: Object.keys(config.engines),
-    models: Object.fromEntries(Object.entries(config.engines).map(([id, e]) => [id, id === "codex" ? Object.keys((e as { prices?: Record<string, unknown> }).prices ?? {}) : ["opus", "sonnet", "haiku", "fable"]])),
+    models: Object.fromEntries(Object.entries(config.engines).map(([id, e]) => [id, id === "codex" ? codexModels((e as { prices?: Record<string, unknown> }).prices ?? {}) : ["opus", "sonnet", "haiku", "fable"]])),
+    // a model the installed Codex client is too old for is listed with the reason, and refused on choosing it
+    unavailable: config.engines.codex ? Object.fromEntries(codexModels(config.engines.codex.prices).flatMap((m) => { const gap = codexClientGap(m, clientOf(ctx)); return gap === undefined ? [] : [[`codex:${m}`, gap]] })) : {},
   }
   const strategyPath = NodePath.join(ctx.root, "governance", "strategy.md")
   const settings = {
@@ -585,14 +598,16 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       const config = ctx.config()
       const asg = parseAssignment(a.assignment)
       if (!config.engines[asg.engine]) throw new ActionError(`engine '${asg.engine}' is not configured; run holdco models preset dual|codex first`)
+      const gap = asg.engine === "codex" ? codexClientGap(asg.model, clientOf(ctx)) : undefined
+      if (gap !== undefined) throw new ActionError(gap)
       let roles: CompanyConfig["roles"]
       if (a.role.startsWith("senior@")) roles = { ...config.roles, by_department: { ...(config.roles.by_department ?? {}), [a.role.slice(7)]: asg } }
       else {
         if (!(ROLE_KINDS as ReadonlyArray<string>).includes(a.role)) throw new ActionError(`unknown role '${a.role}'`)
         roles = { ...config.roles, [a.role as RoleKind]: asg }
       }
-      const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles })
-      if (Exit.isFailure(exit)) throw new ActionError(`refused: ${String(exit.cause).split("\n").filter((l) => l.includes("may not") || l.includes("must") || l.includes("unknown")).join("; ") || String(exit.cause).slice(0, 300)}`)
+      const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines: withTablePrice(config.engines, asg) })
+      if (Exit.isFailure(exit)) throw new ActionError(`refused: ${String(exit.cause).split("\n").filter((l) => l.includes("may not") || l.includes("must") || l.includes("unknown") || l.includes("no price")).join("; ") || String(exit.cause).slice(0, 300)}`)
       ctx.saveConfig(exit.value, `roles: ${a.role} → ${a.assignment}`)
       return { ok: true }
     }

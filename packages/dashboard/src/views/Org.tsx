@@ -32,7 +32,7 @@ export const Org = () => {
     const parts = current.split(":"); const base = parts.slice(0, 2).join(":"); const effort = parts[2]
     const opts = o.engines.flatMap((e) => (o.models[e] ?? []).map((m) => `${e}:${m}`))
     if (!opts.includes(base)) opts.unshift(base)
-    return <div {...ui.row()} style={{ gap: 6 }}><select {...cn(ui.input(), ui.select(), ui.small())} value={base} onChange={(e) => { const next = e.target.value + (effort && e.target.value.startsWith("codex:") ? `:${effort}` : ""); void act({ kind: "role_set", role, assignment: next }, `${role} → ${next}`) }}>{opts.map((v) => <option key={v} value={v}>{v}</option>)}</select>{effort ? <span {...cn(ui.muted(), ui.small())}>{effort}</span> : null}</div>
+    return <div {...ui.row()} style={{ gap: 6 }}><select {...cn(ui.input(), ui.select(), ui.small())} value={base} onChange={(e) => { const next = e.target.value + (effort && e.target.value.startsWith("codex:") ? `:${effort}` : ""); void act({ kind: "role_set", role, assignment: next }, `${role} → ${next}`) }}>{opts.map((v) => { const why = o.unavailable[v]; return <option key={v} value={v} disabled={why !== undefined && v !== base} title={why}>{why ? `${v} — ${t("needs a newer Codex client")}` : v}</option> })}</select>{effort ? <span {...cn(ui.muted(), ui.small())}>{effort}</span> : null}</div>
   }
   const Seat = ({ cls, who, what, role, current, extra }: { cls?: { className: string }; who: string; what: ReactNode; role?: string; current?: string | undefined; extra?: ReactNode }) => (
     <div className={cls ? `${st.seat().className} ${cls.className}` : st.seat().className}><div {...st.who()}>{who}</div><div {...st.what()}>{what}</div>{role && current ? <ModelSelect role={role} current={current} /> : null}{extra}</div>

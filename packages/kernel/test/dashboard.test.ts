@@ -245,4 +245,39 @@ describe("dashboard", () => {
     expect(st.inbox.timeout).toBe("24h")
     expect((await act({ kind: "settings", budget: { monthly_usd: -5 } })).status).toBe(400)
   })
+  test("Codex models come from the kernel's table as well as company.yaml; one the installed client cannot run is listed and refused", async () => {
+    const base = Schema.decodeUnknownSync(CompanyConfig)(Bun.YAML.parse(readFileSync(NodePath.join(dir, "company.yaml"), "utf8")))
+    let config = Schema.decodeUnknownSync(CompanyConfig)({ ...base, engines: { ...base.engines, codex: { auth: "subscription", prices: { "gpt-6-astra": { input_per_mtok: 10, cached_input_per_mtok: 1, output_per_mtok: 50 } } } } })
+    let client: string | undefined = "0.164.0"
+    const second = startDashboard({ root: dir, config: () => config, store, now: () => now, saveConfig: (c) => { config = c }, codexClient: () => client }, 0)
+    const on = async (path: string, body?: Record<string, unknown>) => {
+      const r = await fetch(`http://127.0.0.1:${second.port}${path}`, { ...(body ? { method: "POST", body: JSON.stringify(body) } : {}), headers: { authorization: `Bearer ${token}`, "content-type": "application/json" } })
+      return { status: r.status, body: (await r.json()) as Record<string, any> }
+    }
+    try {
+      const org = (await on("/api/state")).body.org
+      expect(org.models.codex).toEqual(["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"])
+      expect(Object.keys(org.unavailable)).toEqual(["codex:gpt-6.2-astra", "codex:gpt-6.2-sol"])
+      // a table model with no price in company.yaml: assigned, and its price is written with it
+      expect((await on("/api/act", { kind: "role_set", role: "verification", assignment: "codex:gpt-6.1-terra:high" })).body.ok).toBe(true)
+      expect(config.roles.verification).toEqual({ engine: "codex", model: "gpt-6.1-terra", effort: "high" })
+      expect(config.engines.codex?.prices["gpt-6.1-terra"]).toEqual({ input_per_mtok: 1, cached_input_per_mtok: 0.05, output_per_mtok: 5 })
+      // the client is too old for 6.2: refused with the reason, nothing written
+      const refused = await on("/api/act", { kind: "role_set", role: "verification", assignment: "codex:gpt-6.2-sol:high" })
+      expect(refused.status).toBe(400)
+      expect(refused.body.message).toContain("needs Codex client 0.166.0 or later; this company has 0.164.0")
+      expect(config.engines.codex?.prices["gpt-6.2-sol"]).toBeUndefined()
+      // a model in neither place is still refused: its spend could not be metered
+      const unknown = await on("/api/act", { kind: "role_set", role: "verification", assignment: "codex:gpt-9" })
+      expect(unknown.status).toBe(400)
+      expect(unknown.body.message).toContain("no price for codex model 'gpt-9'")
+      // with a client new enough, the same choice goes through
+      client = "0.174.0"
+      expect((await on("/api/state")).body.org.unavailable).toEqual({})
+      expect((await on("/api/act", { kind: "role_set", role: "verification", assignment: "codex:gpt-6.2-sol:high" })).body.ok).toBe(true)
+      expect(config.engines.codex?.prices["gpt-6.2-sol"]).toEqual({ input_per_mtok: 2, cached_input_per_mtok: 0.1, output_per_mtok: 10 })
+    } finally {
+      second.close()
+    }
+  })
 })

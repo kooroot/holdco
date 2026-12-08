@@ -74,7 +74,7 @@ export const QuotaView = Schema.Struct({
   verdict: Schema.Struct({ kind: Schema.Literals(["ok", "pause", "pace"]), reason: NullStr }),
 })
 export const Department = Schema.Struct({ id: Str, share: Num, open: Num, senior: Str, running: Num, actions: Schema.Array(Str) })
-export const Org = Schema.Struct({ executive: Str, improvement: Bool, juniors: Bool, departments: Schema.Array(Department), roles: Schema.Record(Str, Str), by_department: Schema.Record(Str, Str), engines: Schema.Array(Str), models: Schema.Record(Str, Schema.Array(Str)) })
+export const Org = Schema.Struct({ executive: Str, improvement: Bool, juniors: Bool, departments: Schema.Array(Department), roles: Schema.Record(Str, Str), by_department: Schema.Record(Str, Str), engines: Schema.Array(Str), models: Schema.Record(Str, Schema.Array(Str)), unavailable: Schema.Record(Str, Str) })
 export const Settings = Schema.Struct({
   strategy: Str, budget: Schema.Struct({ monthly_usd: Num, session_max_usd: Num }), inbox: Schema.Struct({ batch_at: Str, timeout: Str }), audit_weekly_sample: Num,
   runtime: Schema.Struct({ tick: Str, max_concurrent_sessions: Num, max_attempts: Num }), actions: Schema.Array(Schema.Struct({ id: Str, department: Str, tier: Tier })),

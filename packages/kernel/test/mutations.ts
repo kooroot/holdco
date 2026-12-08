@@ -42,6 +42,8 @@ const WORKTREES = "packages/kernel/src/supervisor/worktrees.ts"
 const ORG = "packages/kernel/src/supervisor/org.ts"
 const PROJECTS = "packages/kernel/src/config/projects.ts"
 const PROJECTS_TEST = "packages/kernel/test/projects.test.ts"
+const API = "packages/kernel/src/dashboard/api.ts"
+const DASHBOARD_TEST = "packages/kernel/test/dashboard.test.ts"
 const SUPERVISOR_TEST = "packages/kernel/test/supervisor.test.ts"
 const SCAFFOLD_TEST = "packages/kernel/test/scaffold.test.ts"
 
@@ -136,6 +138,14 @@ export const MUTATIONS: ReadonlyArray<Mutation> = [
     name: "sandbox: the command shares the host's process namespace", decision: "D96", file: "packages/kernel/src/supervisor/sandbox.ts",
     find: '"bwrap", "--unshare-pid", "--ro-bind"', replace: '"bwrap", "--ro-bind"',
     test: "packages/kernel/test/sandbox.test.ts", match: "bubblewrap: read-only root and a private /tmp first",
+  },
+  {
+    name: "models: a Codex model the installed client is too old for is assigned from the dashboard", decision: "D97", file: API,
+    find: "      if (gap !== undefined) throw new ActionError(gap)\n", replace: "", test: DASHBOARD_TEST, match: "one the installed client cannot run is listed and refused",
+  },
+  {
+    name: "models: a model from the kernel's table is assigned without its price", decision: "D97", file: API,
+    find: "engines: withTablePrice(config.engines, asg) })", replace: "engines: config.engines })", test: DASHBOARD_TEST, match: "one the installed client cannot run is listed and refused",
   },
   {
     name: "project create: a repository is made inside another repository", decision: "D70", file: PROJECTS,

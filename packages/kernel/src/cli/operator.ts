@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync 
 import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
 import { assignmentFor, authMode, CompanyConfig, durationMs, EXECUTOR_STOP_GRACE_DEFAULT, type EngineId, ENGINE_IDS, ROLE_KINDS, type RoleKind, type Tier, budgetMode } from "../config/company.ts"
-import { defaultRoles, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, MODEL_MODES, type ModelMode, parseAssignment, PRICES_CHECKED_ON } from "../config/models.ts"
+import { CODEX_MIN_CLIENT, codexClientGap, defaultRoles, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, MODEL_MODES, type ModelMode, parseAssignment, PRICES_CHECKED_ON, withTablePrice } from "../config/models.ts"
+import { codexClientVersion } from "../engine/codex-client.ts"
 import type { Engine } from "../engine/types.ts"
 import { renderCompanyYaml } from "../scaffold/scaffold.ts"
 import { END_KINDS, END_STATES, type Hold, LinkError, statementHash, Store, type Ticket } from "../store/store.ts"
@@ -679,7 +680,9 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         console.log("\nchange: holdco models set <role|senior@dept> <engine:model[:effort]>   ·   holdco models preset claude|codex|dual   (roles = models)")
       } else if (sub === "prices") {
         console.log(`Codex list prices known to this kernel (USD per million tokens, checked ${PRICES_CHECKED_ON}):`)
-        for (const [m, p] of Object.entries(EXAMPLE_PRICES)) console.log(`  ${m.padEnd(13)} input ${p.input_per_mtok}  cached ${p.cached_input_per_mtok}  output ${p.output_per_mtok}`)
+        const client = codexClientVersion(dir)
+        for (const [m, p] of Object.entries(EXAMPLE_PRICES)) console.log(`  ${m.padEnd(13)} input ${p.input_per_mtok}  cached ${p.cached_input_per_mtok}  output ${p.output_per_mtok}${CODEX_MIN_CLIENT[m] ? `   needs Codex client ${CODEX_MIN_CLIENT[m]}+` : ""}`)
+        console.log(`Codex client in this company: ${client ?? "not installed (holdco models preset codex|dual installs the adapter)"}`)
         if (config.engines.codex) {
           console.log("\ncompany.yaml:engines.codex.prices:")
           for (const [m, p] of Object.entries(config.engines.codex.prices)) console.log(`  ${m.padEnd(13)} input ${p.input_per_mtok}  cached ${p.cached_input_per_mtok}  output ${p.output_per_mtok}`)
@@ -696,7 +699,10 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           if (!(ROLE_KINDS as ReadonlyArray<string>).includes(target)) throw new OperatorError(`unknown role '${target}'; one of ${ROLE_KINDS.join(", ")} or senior@<dept>`)
           roles = { ...config.roles, [target as RoleKind]: a }
         }
-        const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles })
+        // a model the installed Codex client is too old for is refused; --force is for a client the kernel could not read
+        const gap = a.engine === "codex" && !args.has("force") ? codexClientGap(a.model, codexClientVersion(dir)) : undefined
+        if (gap !== undefined) throw new OperatorError(`${gap}\n(--force assigns it anyway)`)
+        const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines: withTablePrice(config.engines, a) })
         if (Exit.isFailure(exit)) throw new OperatorError(`refused:\n${String(exit.cause)}`)
         saveConfig(dir, exit.value, `roles: ${target} → ${value}`)
         console.log(`${target} → ${value} (company.yaml committed; applies to sessions started from the next tick)`)

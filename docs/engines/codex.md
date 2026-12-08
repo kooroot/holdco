@@ -64,7 +64,7 @@ The bottom of the table is why the adapter never sets the SDK's `sandboxMode` (i
 | — | Usage arrives only at turn end | the adapter limits actions and time; the ledger reconciles against billing |
 | — | Example prices in presets | replace with your provider's current rates; the schema refuses a Codex model with no price |
 
-Model ids and prices: `codex debug models` (CLI 0.164.0) lists `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-*`, `gpt-5.5` with effort levels low…ultra; list prices in `config/models.ts` were checked on 2026-10-26 against three price tables synced from OpenAI's pricing page (benchlm.ai, morphllm.com, cloudinsight.cc).
+Model ids and prices: `codex debug models` (CLI 0.164.0) lists `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-*`, `gpt-5.5` with effort levels low…ultra. `gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-6.1-terra` were added to `config/models.ts` on 2026-12-08 from OpenAI's pricing page and the Codex repository's model catalog; the catalog gives the 6.2 models a `minimal_client_version` of 0.166.0, so the kernel lists them and refuses to assign them while the company's Codex client is older (`CODEX_MIN_CLIENT`). List prices were read from OpenAI's pricing page on 2026-12-08. No session has run on the three added models from this kernel.
 
 Sources: Codex hooks and permissions documentation (developers.openai.com/codex/hooks, /codex/permissions), Codex SDK 0.164.0 source (`dist/index.js`: argument construction, binary resolution).
 

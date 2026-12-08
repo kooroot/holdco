@@ -24,7 +24,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync,
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
 import { Cause, Effect, Exit, Schema } from "effect"
-import { assignments, authMode, CompanyConfig, ENGINE_IDS, type EngineId, Preset } from "./config/company.ts"
+import { assignments, authMode, CompanyConfig, ENGINE_IDS, type EngineId, Preset, ROLE_KINDS } from "./config/company.ts"
 import { loadOperatorEnv } from "./cli/env.ts"
 import { createFromAnswers, runWizard, WizardFailed } from "./cli/wizard.ts"
 import { compensations } from "./engine/compensation.ts"
@@ -301,7 +301,12 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
       add(`canary proposals present (${n})`, n > 0, "add Proposal JSON files under evals/canaries/ or the COO is never tested", true)
     }
     if (config.engines.codex) {
-      const { EXAMPLE_PRICES, PRICES_CHECKED_ON } = await import("./config/models.ts")
+      const { codexClientGap, EXAMPLE_PRICES, PRICES_CHECKED_ON } = await import("./config/models.ts")
+      const { codexClientVersion } = await import("./engine/codex-client.ts")
+      const client = codexClientVersion(dir)
+      const assigned = [...ROLE_KINDS.map((k) => config.roles[k]), ...Object.values(config.roles.by_department ?? {})].filter((a) => a?.engine === "codex").map((a) => (a as { model: string }).model)
+      const gaps = [...new Set(assigned)].map((m) => codexClientGap(m, client)).filter((g) => g !== undefined)
+      if (client !== undefined) add(`codex client ${client} runs every Codex model the roles use`, gaps.length === 0, gaps.join("; ") || undefined, true)
       const stale = Object.entries(config.engines.codex.prices).filter(([m, p]) => {
         const k = EXAMPLE_PRICES[m as keyof typeof EXAMPLE_PRICES]
         return k !== undefined && (k.input_per_mtok !== p.input_per_mtok || k.output_per_mtok !== p.output_per_mtok)

@@ -185,6 +185,11 @@ describe("operator commands", () => {
     const dual = holdco("models", "preset", "dual")
     expect(dual.stdout).toContain("engines.codex added")
     expect(dual.stdout).toContain("verification    codex:gpt-6-astra:high")
+    // a Codex model the kernel's table knows is assigned without a price in company.yaml: the price is written with it
+    expect(holdco("models", "set", "verification", "codex:gpt-6.1-terra:high").status).toBe(0)
+    expect(readFileSync(NodePath.join(co, "company.yaml"), "utf8")).toMatch(/gpt-6\.1-terra:\n\s+input_per_mtok: 1\n/)
+    expect(holdco("models", "prices").stdout).toMatch(/gpt-6\.2-sol\s+input 2  cached 0\.1  output 10   needs Codex client 0\.166\.0\+/)
+    expect(holdco("models", "set", "verification", "codex:gpt-9").stderr).toContain("no price for codex model 'gpt-9'")
     expect(readFileSync(NodePath.join(co, "company.yaml"), "utf8")).toMatch(/codex:\n\s+auth: (subscription|api_key)/)
     expect((JSON.parse(readFileSync(NodePath.join(co, "package.json"), "utf8")) as { dependencies: Record<string, string> }).dependencies["@holdco/engine-codex"]).toBe("link:@holdco/engine-codex")
     const back = holdco("models", "preset", "claude")

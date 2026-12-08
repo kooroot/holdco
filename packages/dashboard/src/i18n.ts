@@ -85,6 +85,7 @@ const KO: Record<string, string> = {
   "This month": "이달", "of {m} · {d} in the last 24h · {s} cap per session": "{m} 중 · 최근 24시간 {d} · 세션당 상한 {s}", "Last 14 days": "최근 14일", "Department": "부서", "Share": "몫", "Used": "사용",
   "Session": "세션", "Engine": "엔진", "Turns": "턴", "Cost": "비용", "running": "실행 중", "No sessions in the last 7 days.": "최근 7일 세션 없음.",
   // org
+  "needs a newer Codex client": "더 새로운 Codex 클라이언트 필요",
   "Who reports to whom, what each seat runs on, and what it is allowed to do. Change a model here; company.yaml is committed.": "누가 누구에게 보고하고, 각 자리가 어떤 모델로 돌며, 무엇을 할 수 있는지. 여기서 모델을 바꾸면 company.yaml이 커밋됩니다.",
   "You · Operator": "당신 · 운영자", "company.yaml, approvals, weekly grading, interrupts": "company.yaml, 승인, 주간 채점, 인터럽트", "triage, proposals, allocation": "분류, 제안, 배분", "second key: reviews every T2/T3 proposal": "두 번째 열쇠: 모든 T2/T3 제안 검토",
   "Verification": "검증", "judges every ticket · {p}% of share used": "모든 티켓을 판정 · 몫의 {p}% 사용", "Improvement": "개선", "changes the organization through candidate releases": "후보 릴리스로 조직을 바꿈", "{n} live": "{n} 실행 중",
