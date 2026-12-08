@@ -3,13 +3,20 @@
  * Live runs need ANTHROPIC_API_KEY (or the engine's configured auth_env) and are exercised by the
  * M3 smoke test; the option mapping and result mapping are unit-tested here.
  */
-import { query, type Options, type SDKMessage, type SDKResultMessage } from "@anthropic-ai/claude-agent-sdk"
+import type { Options, SDKMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk"
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import type { Engine, EngineCapabilities, EngineQuota, EngineQuotaWindow, Outcome, ProbeContext, ProbeResult, SessionEvent, SessionSpec, TranslateRequest, TranslateResult, AskRequest, AskResult } from "@holdco/kernel/engine"
-import { resolveClaudeBinary } from "./binary.ts"
+import { packageVersion } from "@holdco/kernel/engine"
+import { resolveClaudeBinary, SDK_PACKAGE, sdkEntry, useCompany } from "./binary.ts"
 import { toClaudeOptions } from "./options.ts"
 import { aborted, fromResult } from "./outcome.ts"
+
+/**
+ * The SDK's `query` from the client in use (the company's install when there is one). The adapter
+ * is typechecked against the version it ships with.
+ */
+const loadQuery = async (): Promise<typeof import("@anthropic-ai/claude-agent-sdk").query> => ((await import(sdkEntry().path)) as typeof import("@anthropic-ai/claude-agent-sdk")).query
 
 export const capabilities: EngineCapabilities = {
   abort: true,
@@ -35,7 +42,7 @@ const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal
   let result: SDKResultMessage | undefined
   try {
     const pending = new Map<string, { name: string; input: unknown }>() // tool_use id → call, until its result arrives
-    for await (const msg of query({ prompt: spec.prompt, options: toClaudeOptions(spec, controller, onEvent) })) {
+    for await (const msg of (await loadQuery())({ prompt: spec.prompt, options: toClaudeOptions(spec, controller, onEvent) })) {
       onEvent({ kind: "activity" })
       if (sessionId === undefined && "session_id" in msg && typeof msg.session_id === "string") {
         sessionId = msg.session_id
@@ -102,7 +109,7 @@ export const translateTexts = async (req: TranslateRequest): Promise<TranslateRe
     env: { ...req.env } as Record<string, string>,
   }
   let result: SDKResultMessage | undefined
-  for await (const msg of query({ prompt: JSON.stringify(req.texts), options })) if (msg.type === "result") result = msg
+  for await (const msg of (await loadQuery())({ prompt: JSON.stringify(req.texts), options })) if (msg.type === "result") result = msg
   if (!result || result.subtype !== "success") throw new Error(`translate: ${result?.subtype ?? "no result"}`)
   const out = (result.structured_output as { texts?: Array<string> } | undefined)?.texts
   if (!out || out.length !== req.texts.length) throw new Error(`translate: expected ${req.texts.length} texts, got ${out?.length ?? 0}`)
@@ -128,7 +135,7 @@ export const ask = async (req: AskRequest): Promise<AskResult> => {
   }
   try {
     let result: SDKResultMessage | undefined
-    for await (const msg of query({ prompt: req.prompt, options })) if (msg.type === "result") result = msg
+    for await (const msg of (await loadQuery())({ prompt: req.prompt, options })) if (msg.type === "result") result = msg
     if (!result || result.subtype !== "success") throw new Error(`ask: ${result?.subtype ?? "no result"}`)
     if (result.structured_output === undefined || result.structured_output === null) throw new Error("ask: the model returned no structured answer")
     return { output: result.structured_output, costUsd: result.total_cost_usd ?? 0 }
@@ -227,7 +234,11 @@ export const probe = async (_ctx: ProbeContext): Promise<ReadonlyArray<ProbeResu
   return out
 }
 
-export const engine: Engine = { id: "claude", capabilities, run, loginStatus, probe, quota, translate: translateTexts, ask }
+export const engine: Engine = {
+  id: "claude", capabilities, run, loginStatus, probe, quota, translate: translateTexts, ask,
+  useCompany,
+  client: () => { const e = sdkEntry(); return { package: SDK_PACKAGE, version: packageVersion(e.path, SDK_PACKAGE), from: e.from } },
+}
 export { resolveClaudeBinary } from "./binary.ts"
 export { CLAUDE_TOOLS, toClaudeOptions, toolLists } from "./options.ts"
 export { fromResult } from "./outcome.ts"

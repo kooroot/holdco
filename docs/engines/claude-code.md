@@ -50,7 +50,7 @@ Supervised sessions do not rely on these: identity is in the closure and the ses
 
 ### 4. Verification status
 
-Verified against `@anthropic-ai/claude-agent-sdk` 0.3.310 type definitions: every option in §1, the result subtypes, `total_cost_usd`, `structured_output`, the hook callback signature. The adapter is typechecked against them and unit-tested (`test/claude.test.ts`).
+Verified against `@anthropic-ai/claude-agent-sdk` type definitions (0.3.310 at first; the adapter now ships with and typechecks against 0.3.337, and a company can install a newer one with `holdco engines update claude`, D97 — the Claude probe checks host dependencies only, so such an update is not exercised beyond install and resolution): every option in §1, the result subtypes, `total_cost_usd`, `structured_output`, the hook callback signature. The adapter is typechecked against them and unit-tested (`test/claude.test.ts`).
 
 Confirm on a live session before relying on them (M3):
 
@@ -82,7 +82,7 @@ The guard binary takes about 12 ms per tool call (TS + Effect, `process.env` and
 
 ### 4. 검증 상태
 
-SDK 0.3.310 타입 정의로 §1의 모든 옵션과 결과 타입을 확인했고, 어댑터는 그 타입으로 타입 검사와 단위 테스트를 거쳤습니다. managed 키 유지 여부(R1), 호스트 샌드박스, 바이너리 훅의 종료 코드 2 차단은 M3 실사용 세션에서 확인합니다.
+SDK 타입 정의(처음 0.3.310, 지금은 0.3.337을 싣고 그 타입으로 검사. 더 새 버전은 `holdco engines update claude`로 회사에 설치할 수 있으나 Claude probe는 호스트 의존성만 확인함)로 §1의 모든 옵션과 결과 타입을 확인했고, 어댑터는 그 타입으로 타입 검사와 단위 테스트를 거쳤습니다. managed 키 유지 여부(R1), 호스트 샌드박스, 바이너리 훅의 종료 코드 2 차단은 M3 실사용 세션에서 확인합니다.
 
 ### 5. 성능
 

@@ -92,11 +92,11 @@ One table in the kernel (`packages/kernel/src/config/models.ts`) is the standard
 
 | Slot | Plays | Claude Code | Codex |
 |---|---|---|---|
-| executive | CEO (and a COO on the same engine) | `opus` | `gpt-6.1-sol` / high |
-| producer | department seniors, Improvement | `opus` | `gpt-6.1-sol` / high |
-| judge | Verification — must differ from every producer | `fable` | `gpt-6-astra` / high |
-| worker | `junior_worker` | `sonnet` | `gpt-6.1-sol` / medium |
-| reader | `junior_reader` | `haiku` | `gpt-6.1-sol` / low |
+| executive | CEO (and a COO on the same engine) | `opus` | `gpt-6.2-sol` / high |
+| producer | department seniors, Improvement | `opus` | `gpt-6.2-sol` / high |
+| judge | Verification — must differ from every producer | `fable` | `gpt-6.2-astra` / high |
+| worker | `junior_worker` | `sonnet` | `gpt-6.2-sol` / medium |
+| reader | `junior_reader` | `haiku` | `gpt-6-luna` / low |
 
 Three modes assemble the `roles` block from those slots:
 
@@ -106,7 +106,7 @@ Three modes assemble the `roles` block from those slots:
 | `codex` | `solo-codex` | sol | astra (if on) | sol | **astra** | sol medium / low | same, on Codex |
 | `dual` | `full` | Claude opus | **Codex sol** | Claude opus | **Codex sol** | Claude sonnet / haiku | the second key and the judge sit on another provider, so their errors are not the producers' errors |
 
-Overrides: `holdco roles set senior claude:sonnet`, `holdco roles set senior@gtm claude:haiku`, `holdco roles set verification codex:gpt-6-astra:high`. Every change is validated: the judge may not share a producer's (engine, model), the COO may not share the CEO's, and a Codex model needs a price. Claude aliases are resolved by Claude Code; Codex ids and the example prices must be checked against your account.
+Overrides: `holdco roles set senior claude:sonnet`, `holdco roles set senior@gtm claude:haiku`, `holdco roles set verification codex:gpt-6.2-astra:high`. Every change is validated: the judge may not share a producer's (engine, model), the COO may not share the CEO's, and a Codex model needs a price. Claude aliases are resolved by Claude Code; Codex ids and the example prices must be checked against your account.
 
 A role kind says what a session may do (its capabilities come from its role file in `org/roles/`); the assignment says what runs it. Independence is compared on the pair (engine, model), so the same model name on two engines counts as different. Putting the judge or the COO on a second provider is not required, but it makes their errors less correlated with the producers', and `doctor` warns when CEO and COO share an engine. See `07-engines.md` for what each engine guarantees and what the kernel adds.
 

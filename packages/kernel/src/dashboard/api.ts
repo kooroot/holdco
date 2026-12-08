@@ -8,10 +8,10 @@ import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
-import { assignmentFor, CompanyConfig, type RoleKind, ROLE_KINDS, type Tier } from "../config/company.ts"
+import { assignmentFor, CompanyConfig, type EngineId, type RoleKind, ROLE_KINDS, type Tier } from "../config/company.ts"
 import { budgetMode, durationMs } from "../config/company.ts"
 import { codexClientGap, codexModels, formatAssignment, parseAssignment, withTablePrice } from "../config/models.ts"
-import { codexClientVersion } from "../engine/codex-client.ts"
+import { checkLatest, ClientError, type ClientDeps, type ClientState, clientState, liveClientDeps, readLatest, revertClient, updateClient, updateFor } from "../engine/client.ts"
 import { addProject, openTicketsFor, parseVerify, type ProjectClass, ProjectError, removeProject, renderVerify, setProject, setShares } from "../config/projects.ts"
 import { graduationCheck } from "../policy/graduation.ts"
 import type { Level } from "../schema/interrupts.ts"
@@ -44,6 +44,8 @@ export interface DashboardContext {
   readonly assistant?: Assistant
   /** The Codex client version this company runs; read from its node_modules when not given. */
   readonly codexClient?: () => string | undefined
+  /** How engine clients are looked up, installed and verified (engine/client.ts); tests pass their own. */
+  readonly clientDeps?: ClientDeps
 }
 
 export interface Assistant {
@@ -83,13 +85,15 @@ const monthStart = (config: CompanyConfig, now: number): number => {
   return Date.UTC(get("year"), get("month") - 1, 1) - offset
 }
 
-/** The Codex client this company runs, read once per company directory (a new install needs a restart anyway). */
-const clients = new Map<string, string | undefined>()
-const clientOf = (ctx: DashboardContext): string | undefined => {
-  if (ctx.codexClient) return ctx.codexClient()
-  if (!clients.has(ctx.root)) clients.set(ctx.root, codexClientVersion(ctx.root))
-  return clients.get(ctx.root)
+/** Each engine's client for a company, read from disk once and again after an update or a revert. */
+const clientCache = new Map<string, Partial<Record<EngineId, ClientState>>>()
+const clientOfEngine = (ctx: DashboardContext, id: EngineId): ClientState => {
+  const cached = clientCache.get(ctx.root) ?? {}
+  if (!cached[id]) { cached[id] = clientState(ctx.root, id); clientCache.set(ctx.root, cached) }
+  return cached[id] as ClientState
 }
+/** The Codex client version this company runs: what decides which Codex models can be assigned. */
+const clientOf = (ctx: DashboardContext): string | undefined => (ctx.codexClient ? ctx.codexClient() : clientOfEngine(ctx, "codex").version)
 
 const projectRepo = (ctx: DashboardContext, t: Pick<Ticket, "project">): string => {
   const p = ctx.config().projects.find((x) => x.id === t.project)
@@ -223,6 +227,14 @@ export const snapshot = (ctx: DashboardContext) => {
     // a model the installed Codex client is too old for is listed with the reason, and refused on choosing it
     unavailable: config.engines.codex ? Object.fromEntries(codexModels(config.engines.codex.prices).flatMap((m) => { const gap = codexClientGap(m, clientOf(ctx)); return gap === undefined ? [] : [[`codex:${m}`, gap]] })) : {},
   }
+  const latest = readLatest(ctx.root)
+  const engine_clients = {
+    checked_at: latest?.checked_at ?? null,
+    rows: (Object.keys(config.engines) as Array<EngineId>).map((id) => {
+      const c = clientOfEngine(ctx, id)
+      return { engine: id, package: c.package, version: c.version ?? null, from: c.from, shipped: c.shipped ?? null, unverified: c.unverified ?? null, latest: latest?.latest[id] ?? null, update: updateFor(c, latest) ?? null, error: latest?.errors[id] ?? null }
+    }),
+  }
   const strategyPath = NodePath.join(ctx.root, "governance", "strategy.md")
   const settings = {
     strategy: existsSync(strategyPath) ? readFileSync(strategyPath, "utf8") : "",
@@ -280,6 +292,7 @@ export const snapshot = (ctx: DashboardContext) => {
     // When the CEO next runs: its cycle, or — with nothing open — the idle wake (backoff from 5 min), whichever is first.
     next_ceo_at: config.modules.executive === "none" ? null : waiting.length === 0 && running.length === 0 ? Math.min(lastCeo + ceoCycleMs, lastCeo + idleWakeMs(Number(store.getMeta("ceo_idle_streak") ?? 0))) : lastCeo + ceoCycleMs,
     org,
+    engine_clients,
     settings,
   }
 }
@@ -388,6 +401,9 @@ export type Action =
   | { kind: "ticket_edit"; milestone?: number | null; id: string; title?: string; goal?: string; why?: string; criteria?: ReadonlyArray<string>; priority?: number; action?: string | null; project?: string | null; department?: string }
   | { kind: "comment"; id: string; body: string }
   | { kind: "role_set"; role: string; assignment: string }
+  | { kind: "engine_check" }
+  | { kind: "engine_update"; engine: EngineId; version?: string }
+  | { kind: "engine_revert"; engine: EngineId }
   | { kind: "project_add"; path: string; id?: string; class?: ProjectClass; share?: number; verify?: string; create?: boolean }
   | { kind: "project_set"; id: string; share?: number; class?: ProjectClass; verify?: string; kill_criteria?: string | null; min_tier?: Tier | null }
   | { kind: "project_shares"; shares: Readonly<Record<string, number>> }
@@ -593,6 +609,24 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       // D91: a running session is handed the note mid-run; where exactly depends on its engine, which the supervisor knows
       const live = store.openSessions().find((x) => x.ticket_id === t.id && (x.kind === "senior" || x.kind === "improvement" || x.kind === "verification"))
       return { ok: true, id, reaches: ctx.supervisor ? ctx.supervisor.steerReach(t.id) : live ? `the running ${live.kind} session mid-run where its engine allows (holdco engines), or else the next session` : "the next session on this ticket" }
+    }
+    case "engine_check": {
+      const latest = await checkLatest(ctx.root, Object.keys(ctx.config().engines) as Array<EngineId>, now, (ctx.clientDeps ?? liveClientDeps).lookup)
+      return { ok: true, latest: latest.latest, errors: latest.errors }
+    }
+    case "engine_update":
+    case "engine_revert": {
+      if (!ctx.config().engines[a.engine]) throw new ActionError(`engine '${a.engine}' is not configured`)
+      try {
+        const deps = ctx.clientDeps ?? liveClientDeps
+        const change = a.kind === "engine_update" ? await updateClient(ctx.root, a.engine, a.version, deps) : revertClient(ctx.root, a.engine, deps)
+        return { ok: true, note: change.note, from: change.from ?? null, to: change.to ?? null }
+      } catch (e) {
+        if (e instanceof ClientError) throw new ActionError(e.message)
+        throw e
+      } finally {
+        clientCache.delete(ctx.root)
+      }
     }
     case "role_set": {
       const config = ctx.config()

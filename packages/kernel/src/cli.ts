@@ -123,10 +123,11 @@ const decodeConfig = (file: string): { config?: CompanyConfig; errors: Array<str
 // ── engines ────────────────────────────────────────────────────────────────
 
 /** Load an engine adapter as the company resolves it (its own node_modules), not as the kernel does. */
-const loadEngine = async (id: EngineId, dir: string): Promise<Pick<Engine, "capabilities" | "probe" | "loginStatus" | "quota"> | string> => {
+const loadEngine = async (id: EngineId, dir: string): Promise<Pick<Engine, "capabilities" | "probe" | "loginStatus" | "quota" | "client" | "models"> | string> => {
   try {
     const path = Bun.resolveSync(`@holdco/engine-${id}`, dir)
     const mod = await import(path)
+    mod.engine?.useCompany?.(dir) // a client the company installed is used instead of the adapter's own
     return mod.engine ?? `@holdco/engine-${id} does not export 'engine'`
   } catch (e) {
     return `@holdco/engine-${id} is not installed in ${dir} (${String(e).split("\n")[0]})`
@@ -215,6 +216,13 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
   if (config) {
     for (const id of Object.keys(config.engines) as Array<EngineId>) {
       const engine = await loadEngine(id, dir)
+      {
+        // which client sessions run on; one the company installed without its checks passing is not used
+        const { clientState } = await import("./engine/client.ts")
+        const c = clientState(dir, id)
+        if (c.from !== "missing") add(`engine '${id}' client: ${c.package} ${c.version ?? "?"} (${c.from === "company" ? `installed by this company; the adapter ships ${c.shipped ?? "?"}` : "the one the adapter ships with"})`, true)
+        if (c.unverified) add(`engine '${id}': ${c.package} ${c.unverified} is installed here but not in use`, false, `its checks have not passed; holdco engines update ${id} --to ${c.unverified} runs them, holdco engines revert ${id} removes it`, true)
+      }
       add(`engine '${id}' adapter installed`, typeof engine !== "string", typeof engine === "string" ? `${engine.split("\n")[0]}; run holdco models preset <mode> again or add @holdco/engine-${id} to package.json and bun install` : undefined)
       if (typeof engine !== "string" && engine.probe !== undefined && executable) {
         const scratch = mkdtempSync(NodePath.join(tmpdir(), `holdco-probe-${id}-`))
@@ -302,8 +310,8 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
     }
     if (config.engines.codex) {
       const { codexClientGap, EXAMPLE_PRICES, PRICES_CHECKED_ON } = await import("./config/models.ts")
-      const { codexClientVersion } = await import("./engine/codex-client.ts")
-      const client = codexClientVersion(dir)
+      const { clientState } = await import("./engine/client.ts")
+      const client = clientState(dir, "codex").version
       const assigned = [...ROLE_KINDS.map((k) => config.roles[k]), ...Object.values(config.roles.by_department ?? {})].filter((a) => a?.engine === "codex").map((a) => (a as { model: string }).model)
       const gaps = [...new Set(assigned)].map((m) => codexClientGap(m, client)).filter((g) => g !== undefined)
       if (client !== undefined) add(`codex client ${client} runs every Codex model the roles use`, gaps.length === 0, gaps.join("; ") || undefined, true)
@@ -415,6 +423,20 @@ switch (cmd) {
     const dir = instanceDir()
     const { config, errors } = decodeConfig(NodePath.join(dir, "company.yaml"))
     if (!config) fail(errors.join("\n"))
+    // check | update | revert | verify: the client each engine runs (cli/operator.ts, engine/client.ts)
+    const clients = async (sub: string) => {
+      const { runOperator, OperatorError } = await import("./cli/operator.ts")
+      try {
+        await runOperator("engines", { positional: ["engines", sub, ...positional.slice(2)], flag, has }, dir)
+      } catch (e) {
+        if (e instanceof OperatorError) fail(e.message)
+        throw e
+      }
+    }
+    if (positional[1] !== undefined) {
+      await clients(positional[1])
+      break
+    }
     const assigned = assignments(config!)
     for (const id of ENGINE_IDS) {
       if (!config!.engines[id]) continue
@@ -429,6 +451,8 @@ switch (cmd) {
       if (comps.length === 0) console.log("  every guarantee is native; no kernel compensation")
       for (const c of comps) console.log(`  [${c.strength}] ${c.gap} → ${c.kernelDoes}`)
     }
+    console.log("\nclients (the SDK and CLI sessions run on):")
+    await clients("show")
     break
   }
   case "validate": {

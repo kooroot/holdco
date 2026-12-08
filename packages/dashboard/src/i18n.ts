@@ -85,6 +85,12 @@ const KO: Record<string, string> = {
   "This month": "이달", "of {m} · {d} in the last 24h · {s} cap per session": "{m} 중 · 최근 24시간 {d} · 세션당 상한 {s}", "Last 14 days": "최근 14일", "Department": "부서", "Share": "몫", "Used": "사용",
   "Session": "세션", "Engine": "엔진", "Turns": "턴", "Cost": "비용", "running": "실행 중", "No sessions in the last 7 days.": "최근 7일 세션 없음.",
   // org
+  "Engines": "엔진", "The Claude Code and Codex clients sessions run on. An update is kept only if the kernel's sandbox and hook checks pass on it; otherwise the previous one is put back.": "세션이 실제로 돌아가는 Claude Code·Codex 클라이언트입니다. 업데이트는 커널의 샌드박스·훅 검사를 통과할 때만 유지되고, 실패하면 이전 버전으로 되돌립니다.",
+  "Check for updates": "업데이트 확인", "Checking…": "확인 중…", "updated here": "여기서 업데이트함", "not installed": "설치 안 됨", "{v} available": "{v} 나옴", "up to date": "최신",
+  "Installed by this company; the kernel ships {v}": "이 회사에 설치한 버전입니다. 커널 기본은 {v}", "{v} is installed here but its checks have not passed, so it is not used.": "{v}이(가) 설치돼 있지만 검사를 통과하지 않아 쓰지 않습니다.",
+  "Could not check: {e}": "확인 실패: {e}", "Installing and checking…": "설치하고 검사하는 중…", "Update to {v}": "{v}(으)로 업데이트", "Back to {v}": "{v}(으)로 되돌리기",
+  "Remove this company's install; sessions go back to the client the kernel ships with.": "이 회사에 설치한 버전을 지우고 커널 기본 클라이언트로 돌아갑니다.",
+  "Checked {t} ago.": "{t} 전에 확인함.", "Not checked yet.": "아직 확인하지 않았습니다.", "New sessions use an updated client right away; running ones finish on the one they started with.": "새 세션은 바로 업데이트된 클라이언트를 쓰고, 돌고 있던 세션은 시작한 버전으로 끝납니다.",
   "needs a newer Codex client": "더 새로운 Codex 클라이언트 필요",
   "Who reports to whom, what each seat runs on, and what it is allowed to do. Change a model here; company.yaml is committed.": "누가 누구에게 보고하고, 각 자리가 어떤 모델로 돌며, 무엇을 할 수 있는지. 여기서 모델을 바꾸면 company.yaml이 커밋됩니다.",
   "You · Operator": "당신 · 운영자", "company.yaml, approvals, weekly grading, interrupts": "company.yaml, 승인, 주간 채점, 인터럽트", "triage, proposals, allocation": "분류, 제안, 배분", "second key: reviews every T2/T3 proposal": "두 번째 열쇠: 모든 T2/T3 제안 검토",

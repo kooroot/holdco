@@ -145,6 +145,15 @@ export interface Engine {
    * engine's sandbox really enforces what the kernel asks (e.g. a denied path is unreadable).
    */
   probe?(ctx: ProbeContext): Promise<ReadonlyArray<ProbeResult>>
+  /**
+   * The company this adapter serves, told once when the kernel loads it. A client the company
+   * installed itself (engine/client.ts) is then used instead of the one the adapter ships with.
+   */
+  useCompany?(root: string): void
+  /** The client sessions will run on: its package, version, and whose install it is. */
+  client?(): EngineClient
+  /** The models the client's own catalog lists, when it can say (Codex: `codex debug models`). */
+  models?(): ReadonlyArray<EngineModel>
   /** Optional: is the Operator's subscription login usable on this host? (`holdco doctor`) */
   loginStatus?(env: Record<string, string | undefined>): Promise<ProbeResult>
   /**
@@ -208,6 +217,19 @@ export interface EngineQuotaWindow {
   readonly usedPct: number
   readonly resetsAt: number | null
   readonly lengthMs: number | null
+}
+
+export interface EngineClient {
+  readonly package: string
+  readonly version: string | undefined
+  readonly from: "company" | "adapter"
+}
+
+export interface EngineModel {
+  readonly id: string
+  /** Listed by the client but not meant for picking (internal or preview entries). */
+  readonly hidden: boolean
+  readonly efforts: ReadonlyArray<string>
 }
 
 export interface ProbeContext {

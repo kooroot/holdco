@@ -4,12 +4,13 @@
  * (D29): an agent's shell has none, and the sandbox already denies it the state database.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
 import { assignmentFor, authMode, CompanyConfig, durationMs, EXECUTOR_STOP_GRACE_DEFAULT, type EngineId, ENGINE_IDS, ROLE_KINDS, type RoleKind, type Tier, budgetMode } from "../config/company.ts"
 import { CODEX_MIN_CLIENT, codexClientGap, defaultRoles, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, MODEL_MODES, type ModelMode, parseAssignment, PRICES_CHECKED_ON, withTablePrice } from "../config/models.ts"
-import { codexClientVersion } from "../engine/codex-client.ts"
+import { checkLatest, ClientError, clientState, CLIENT_PACKAGE, readLatest, revertClient, updateClient, updateFor } from "../engine/client.ts"
 import type { Engine } from "../engine/types.ts"
 import { renderCompanyYaml } from "../scaffold/scaffold.ts"
 import { END_KINDS, END_STATES, type Hold, LinkError, statementHash, Store, type Ticket } from "../store/store.ts"
@@ -60,7 +61,9 @@ const loadEngines = async (config: CompanyConfig, dir: string): Promise<Map<Engi
   for (const id of ENGINE_IDS) {
     if (!config.engines[id]) continue
     const mod = await import(Bun.resolveSync(`@holdco/engine-${id}`, dir))
-    out.set(id, mod.engine as Engine)
+    const engine = mod.engine as Engine
+    engine.useCompany?.(dir) // a client the company installed is used instead of the adapter's own
+    out.set(id, engine)
   }
   return out
 }
@@ -680,7 +683,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         console.log("\nchange: holdco models set <role|senior@dept> <engine:model[:effort]>   ·   holdco models preset claude|codex|dual   (roles = models)")
       } else if (sub === "prices") {
         console.log(`Codex list prices known to this kernel (USD per million tokens, checked ${PRICES_CHECKED_ON}):`)
-        const client = codexClientVersion(dir)
+        const client = clientState(dir, "codex").version
         for (const [m, p] of Object.entries(EXAMPLE_PRICES)) console.log(`  ${m.padEnd(13)} input ${p.input_per_mtok}  cached ${p.cached_input_per_mtok}  output ${p.output_per_mtok}${CODEX_MIN_CLIENT[m] ? `   needs Codex client ${CODEX_MIN_CLIENT[m]}+` : ""}`)
         console.log(`Codex client in this company: ${client ?? "not installed (holdco models preset codex|dual installs the adapter)"}`)
         if (config.engines.codex) {
@@ -700,7 +703,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           roles = { ...config.roles, [target as RoleKind]: a }
         }
         // a model the installed Codex client is too old for is refused; --force is for a client the kernel could not read
-        const gap = a.engine === "codex" && !args.has("force") ? codexClientGap(a.model, codexClientVersion(dir)) : undefined
+        const gap = a.engine === "codex" && !args.has("force") ? codexClientGap(a.model, clientState(dir, "codex").version) : undefined
         if (gap !== undefined) throw new OperatorError(`${gap}\n(--force assigns it anyway)`)
         const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines: withTablePrice(config.engines, a) })
         if (Exit.isFailure(exit)) throw new OperatorError(`refused:\n${String(exit.cause)}`)
@@ -741,6 +744,72 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         for (const kind of ROLE_KINDS) if (exit.value.roles[kind]) console.log(`${kind.padEnd(15)} ${formatAssignment(assignmentFor(exit.value, kind))}`)
         if (needsCodex && !codexLoggedIn && codex?.auth === "subscription") console.log("note: no ~/.codex/auth.json yet — run `codex login`, then holdco doctor")
       } else throw new OperatorError("usage: holdco models [show] | set <role|senior@dept> <engine:model[:effort]> | preset claude|codex|dual   | prices   (holdco roles is the same command)")
+      return true
+    }
+    case "engines": {
+      // [show] | check | update [claude|codex|all] [--to <version>] | revert <id> | verify <id>
+      // The client (SDK and the CLI it bundles) each engine's sessions run on: engine/client.ts.
+      const config = loadConfig(dir)
+      const ids = Object.keys(config.engines) as Array<EngineId>
+      const pick = (arg: string | undefined): Array<EngineId> => {
+        if (arg === undefined || arg === "all") return ids
+        if (!(ids as Array<string>).includes(arg)) throw new OperatorError(`engine '${arg}' is not configured here; one of ${ids.join(", ")}`)
+        return [arg as EngineId]
+      }
+      const show = (latest = readLatest(dir)) => {
+        for (const id of ids) {
+          const c = clientState(dir, id)
+          const newer = updateFor(c, latest)
+          const where = c.from === "company" ? `installed by this company; the adapter ships ${c.shipped ?? "?"}` : c.from === "adapter" ? "the one the adapter ships with" : "adapter not installed"
+          if (c.unverified) console.log(`${id.padEnd(7)} ${c.package} ${c.unverified} is installed here but its checks have not passed, so it is not used: holdco engines update ${id} --to ${c.unverified}, or holdco engines revert ${id}`)
+          console.log(`${id.padEnd(7)} ${c.package} ${c.version ?? "—"}  (${where})${newer ? `   → ${newer} available: holdco engines update ${id}` : latest?.latest[id] ? "   up to date" : ""}${latest?.errors[id] ? `   (check failed: ${latest.errors[id]})` : ""}`)
+        }
+        console.log(latest ? `checked ${new Date(latest.checked_at).toISOString().slice(0, 16).replace("T", " ")} UTC` : "not checked yet: holdco engines check")
+      }
+      if (sub === undefined || sub === "show") show()
+      else if (sub === "check") show(await checkLatest(dir, ids, now))
+      else if (sub === "update") {
+        const to = args.flag("to")
+        const targets = pick(args.positional[2])
+        if (to !== undefined && targets.length !== 1) throw new OperatorError("--to needs one engine: holdco engines update codex --to 0.174.0")
+        let failed = false
+        for (const id of targets) {
+          try {
+            console.log(`${id}: installing ${to ?? "the latest"} ${CLIENT_PACKAGE[id]} and running the kernel's checks on it…`)
+            console.log((await updateClient(dir, id, to)).note)
+          } catch (e) {
+            if (!(e instanceof ClientError)) throw e
+            failed = true
+            console.error(e.message)
+          }
+        }
+        if (failed) throw new OperatorError("not every engine was updated (see above)")
+      } else if (sub === "revert") {
+        const id = args.positional[2]
+        if (id === undefined) throw new OperatorError("usage: holdco engines revert <claude|codex>")
+        try { console.log(revertClient(dir, pick(id)[0] as EngineId).note) } catch (e) { throw e instanceof ClientError ? new OperatorError(e.message) : e }
+      } else if (sub === "verify") {
+        // the adapter's probe on the client this company runs; one line per check, exit 1 when any fails
+        const id = pick(args.positional[2])[0] as EngineId
+        if (args.positional[2] === undefined) throw new OperatorError("usage: holdco engines verify <claude|codex>")
+        const engine = (await loadEngines(config, dir)).get(id) as Engine
+        const c = engine.client?.()
+        console.log(`${id}: ${c ? `${c.package} ${c.version ?? "?"} (${c.from})` : "client unknown"}`)
+        const scratch = mkdtempSync(NodePath.join(tmpdir(), `holdco-verify-${id}-`))
+        let bad = 0
+        try {
+          for (const r of await engine.probe?.({ scratchDir: scratch, hookCommand: NodePath.join(dir, ".claude", "hooks", "pre-tool-use") }) ?? []) {
+            if (!r.ok) bad++
+            console.log(`${r.ok ? "ok  " : "FAIL"} ${r.name}${r.detail ? ` — ${r.detail}` : ""}`)
+          }
+        } catch (e) {
+          bad++
+          console.log(`FAIL the probe ran — ${String(e).split("\n")[0]}`)
+        } finally {
+          rmSync(scratch, { recursive: true, force: true })
+        }
+        if (bad > 0) throw new OperatorError(`${bad} check${bad === 1 ? "" : "s"} failed on this client`)
+      } else throw new OperatorError("usage: holdco engines [show] | check | update [claude|codex|all] [--to <version>] | revert <claude|codex> | verify <claude|codex>")
       return true
     }
     case "service": {

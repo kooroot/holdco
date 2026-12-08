@@ -124,6 +124,19 @@ describe("generated engine home", () => {
     for (const f of DISABLED_FEATURES) expect(config).toContain(`${f} = false`)
     expect(config).toContain("multi_agent = false")
   })
+  test("subagent tools are switched off by the key that covers every version of them", () => {
+    expect(config).toContain("[agents]\nenabled = false")
+  })
+  test("a flag the client does not know, or has removed, is not written; without the client's list every flag is", () => {
+    const known = new Map([["multi_agent", "deprecated"], ["plugins", "stable"], ["apps", "removed"]])
+    const c = toCodexOptions(spec(), binary, known).files["config.toml"]?.body as string
+    expect(c).toContain("multi_agent = false") // deprecated is still honoured
+    expect(c).toContain("plugins = false")
+    expect(c).not.toContain("apps = false")
+    expect(c).not.toContain("daemon_updates")
+    expect(c).toContain("hooks = true")
+    expect(c).toContain("[agents]\nenabled = false")
+  })
   test("company tools via MCP with a session token from the environment", () => {
     expect(config).toContain("[mcp_servers.company]")
     expect(config).toContain('default_tools_approval_mode = "approve"') // else "requires approval, but approval policy is never"

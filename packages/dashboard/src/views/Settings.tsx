@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react"
-import { useAct, useSnapshot } from "../hooks.ts"
+import { toast, useAct, useSnapshot } from "../hooks.ts"
 import { cn, Button, Card, Empty, Head, Meter, Pill, Td, Th, ui } from "../ui.tsx"
 import { t, useLang, LANGS, setLang, type Lang } from "../i18n.ts"
-import { usd } from "../format.ts"
-import type { Snapshot } from "../api.ts"
+import { ago, usd } from "../format.ts"
+import { api, type Snapshot } from "../api.ts"
 import { style } from "../../zyzz.config.ts"
 
 const overAllocated = style({ color: "bad", fontSize: "sm" })
@@ -70,6 +70,70 @@ const Projects = ({ S, act }: { S: Snapshot; act: ReturnType<typeof useAct> }) =
   )
 }
 
+const engineRow = style({ display: "grid", gridTemplateColumns: "88px 1fr auto !custom", gap: "md", alignItems: "center", paddingBlock: "8px !custom", borderTopWidth: "1px !custom", borderTopStyle: "solid", borderTopColor: "line" })
+const failureBox = style({ whiteSpace: "pre-wrap", fontFamily: "mono", fontSize: "12px !custom", color: "bad", margin: "0 !custom" })
+const STALE_MS = 12 * 3600_000
+
+/**
+ * The client (SDK and bundled CLI) each engine's sessions run on. A newer one is installed in the
+ * company and kept only if the kernel's checks pass on it; a failed check puts the old one back
+ * and its lines are shown here.
+ */
+const Engines = ({ S, refresh }: { S: Snapshot; refresh: () => void }) => {
+  const E = S.engine_clients
+  const [busy, setBusy] = useState<string | null>(null)
+  const [failure, setFailure] = useState<{ engine: string; text: string } | null>(null)
+  const run = async (key: string, action: Parameters<typeof api.act>[0], engine?: string) => {
+    setBusy(key)
+    if (engine) setFailure(null)
+    try {
+      const r = await api.act(action)
+      if (typeof r["note"] === "string") toast(r["note"])
+    } catch (e) {
+      const text = e instanceof Error ? e.message : String(e)
+      if (engine) setFailure({ engine, text })
+      else toast(text, true)
+    } finally {
+      setBusy(null)
+      refresh()
+    }
+  }
+  // once per visit: ask the registry when the last answer is old
+  useEffect(() => {
+    if (E.rows.length > 0 && (E.checked_at === null || S.now - E.checked_at > STALE_MS)) void run("check", { kind: "engine_check" })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  if (E.rows.length === 0) return null
+  return (
+    <Card pad><div {...ui.stack()}>
+      <div {...ui.row()} style={{ justifyContent: "space-between" }}>
+        <div><h3 {...ui.h3()}>{t("Engines")}</h3><p {...cn(ui.small(), ui.muted())} style={{ margin: "4px 0 0" }}>{t("The Claude Code and Codex clients sessions run on. An update is kept only if the kernel's sandbox and hook checks pass on it; otherwise the previous one is put back.")}</p></div>
+        <Button sm disabled={busy !== null} onClick={() => void run("check", { kind: "engine_check" })}>{busy === "check" ? t("Checking…") : t("Check for updates")}</Button>
+      </div>
+      <div>
+        {E.rows.map((r) => (
+          <div key={r.engine} {...engineRow()}>
+            <strong>{r.engine === "claude" ? "Claude Code" : "Codex"}</strong>
+            <div {...ui.small()}>
+              <span {...ui.mono()}>{r.package} {r.version ?? "—"}</span>{" "}
+              {r.from === "company" ? <Pill tone="kernel" title={t("Installed by this company; the kernel ships {v}", { v: r.shipped ?? "?" })}>{t("updated here")}</Pill> : r.from === "missing" ? <Pill tone="bad">{t("not installed")}</Pill> : null}{" "}
+              {r.update ? <Pill tone="signal">{t("{v} available", { v: r.update })}</Pill> : r.latest ? <Pill tone="ok">{t("up to date")}</Pill> : null}
+              {r.unverified ? <div {...ui.muted()}>{t("{v} is installed here but its checks have not passed, so it is not used.", { v: r.unverified })}</div> : null}
+              {r.error ? <div {...ui.muted()}>{t("Could not check: {e}", { e: r.error })}</div> : null}
+            </div>
+            <div {...ui.row()} style={{ gap: 6 }}>
+              {r.update ? <Button sm tone="primary" disabled={busy !== null} onClick={() => void run(`update:${r.engine}`, { kind: "engine_update", engine: r.engine as "claude" | "codex", version: r.update as string }, r.engine)}>{busy === `update:${r.engine}` ? t("Installing and checking…") : t("Update to {v}", { v: r.update })}</Button> : null}
+              {(r.from === "company" || r.unverified) && r.update !== r.shipped ? <Button sm disabled={busy !== null} title={t("Remove this company's install; sessions go back to the client the kernel ships with.")} onClick={() => void run(`revert:${r.engine}`, { kind: "engine_revert", engine: r.engine as "claude" | "codex" }, r.engine)}>{t("Back to {v}", { v: r.shipped ?? "?" })}</Button> : null}
+            </div>
+          </div>
+        ))}
+      </div>
+      {failure ? <pre {...failureBox()}>{failure.text}</pre> : null}
+      <div {...cn(ui.small(), ui.muted())}>{E.checked_at ? t("Checked {t} ago.", { t: ago(S.now - E.checked_at) }) : t("Not checked yet.")} {t("New sessions use an updated client right away; running ones finish on the one they started with.")}</div>
+    </div></Card>
+  )
+}
+
 export const Settings = () => {
   const q = useSnapshot()
   const act = useAct()
@@ -88,6 +152,7 @@ export const Settings = () => {
     <>
       <Head title={t("Settings")} lead={t("What the company is for and how much it may spend. Every save is committed to company.yaml or docs/holdco/strategy.md.")} />
       <div {...ui.stack()} style={{ marginBottom: 14 }}><Projects S={S} act={act} /></div>
+      <div {...ui.stack()} style={{ marginBottom: 14 }}><Engines S={S} refresh={() => void q.refetch()} /></div>
       <div {...ui.grid2()}>
         <Card pad><div {...ui.stack()}>
           <div><h3 {...ui.h3()}>{t("Strategy")}</h3><p {...cn(ui.small(), ui.muted())} style={{ margin: "4px 0 0" }}>{t("The CEO reads this at every triage. Objectives, constraints, what not to do.")}</p></div>

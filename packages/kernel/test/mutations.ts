@@ -140,6 +140,20 @@ export const MUTATIONS: ReadonlyArray<Mutation> = [
     test: "packages/kernel/test/sandbox.test.ts", match: "bubblewrap: read-only root and a private /tmp first",
   },
   {
+    name: "engines: a client whose checks fail is kept", decision: "D97", file: "packages/kernel/src/engine/client.ts",
+    find: "  if (failures.length > 0) {\n    restore()\n", replace: "  if (false) {\n    restore()\n", test: "packages/kernel/test/client.test.ts", match: "a client whose checks fail is not kept",
+  },
+  {
+    name: "engines: a client installed without its checks passing is used", decision: "D97", file: "packages/kernel/src/engine/client.ts",
+    find: '(process.env["HOLDCO_CLIENT_UNVERIFIED"] === "1" || (mine.version !== undefined && verifiedVersion(company, pkg) === mine.version))', replace: "true",
+    test: "packages/kernel/test/client.test.ts", match: "a client installed by hand is not used",
+  },
+  {
+    name: "codex: subagent tools are left on", decision: "D97", file: "packages/engine-codex/src/options.ts",
+    find: "    agents: { enabled: false },\n", replace: "", test: "packages/engine-codex/test/codex.live.test.ts", match: "every probe passes",
+    unless: () => process.platform !== "linux" ? "the live Codex probe runs on Linux only" : undefined,
+  },
+  {
     name: "models: a Codex model the installed client is too old for is assigned from the dashboard", decision: "D97", file: API,
     find: "      if (gap !== undefined) throw new ActionError(gap)\n", replace: "", test: DASHBOARD_TEST, match: "one the installed client cannot run is listed and refused",
   },

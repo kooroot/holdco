@@ -35,11 +35,11 @@ engines:
   codex:
     auth_env: OPENAI_API_KEY
     prices:
-      gpt-6-astra:
-        input_per_mtok: 10
-        cached_input_per_mtok: 1
-        output_per_mtok: 50
-      gpt-6.1-sol:
+      gpt-6.2-astra:
+        input_per_mtok: 8
+        cached_input_per_mtok: 0.4
+        output_per_mtok: 40
+      gpt-6.2-sol:
         input_per_mtok: 2
         cached_input_per_mtok: 0.1
         output_per_mtok: 10
@@ -50,19 +50,19 @@ engines:
 roles:
   ceo:
     engine: codex
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     effort: high
   senior:
     engine: codex
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     effort: high
   verification:
     engine: codex
-    model: gpt-6-astra
+    model: gpt-6.2-astra
     effort: high
   junior_worker:
     engine: codex
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     effort: medium
   junior_reader:
     engine: codex

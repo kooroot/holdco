@@ -37,9 +37,9 @@ Each engine lives in its own package (`@holdco/engine-claude`, `@holdco/engine-c
 
 ### 3. Capability matrix
 
-"Verified" means checked against the installed SDK's type definitions or, for Codex, against the Codex CLI 0.164.0 binary itself (`--strict-config`, `codex doctor`, `codex sandbox`).
+"Verified" means checked against the installed SDK's type definitions or, for Codex, against the Codex CLI binary itself (`--strict-config`, `codex doctor`, `codex sandbox`, and one turn against a stand-in model; first on 0.164.0, and by the probe on whichever client is in use since D97).
 
-| Guarantee | Claude Code (Agent SDK 0.3.310) | Codex (SDK + CLI 0.164.0) | Kernel compensation for the gap |
+| Guarantee | Claude Code (Agent SDK 0.3.337) | Codex (SDK + CLI 0.174.0) | Kernel compensation for the gap |
 |---|---|---|---|
 | Abort | `abortController` ✔ | `signal` on the turn ✔ | — |
 | Structured output | `outputFormat: json_schema` ✔ | `outputSchema` ✔ | — |

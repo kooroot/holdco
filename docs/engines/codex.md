@@ -64,9 +64,23 @@ The bottom of the table is why the adapter never sets the SDK's `sandboxMode` (i
 | — | Usage arrives only at turn end | the adapter limits actions and time; the ledger reconciles against billing |
 | — | Example prices in presets | replace with your provider's current rates; the schema refuses a Codex model with no price |
 
-Model ids and prices: `codex debug models` (CLI 0.164.0) lists `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-*`, `gpt-5.5` with effort levels low…ultra. `gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-6.1-terra` were added to `config/models.ts` on 2026-12-08 from OpenAI's pricing page and the Codex repository's model catalog; the catalog gives the 6.2 models a `minimal_client_version` of 0.166.0, so the kernel lists them and refuses to assign them while the company's Codex client is older (`CODEX_MIN_CLIENT`). List prices were read from OpenAI's pricing page on 2026-12-08. No session has run on the three added models from this kernel.
+Model ids and prices: the ids are the ones the client's own catalog lists (`codex debug models`). CLI 0.164.0 lists `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-*`, `gpt-5.5`; CLI 0.174.0 adds `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.1-terra`. List prices in `config/models.ts` were read from OpenAI's pricing page on 2026-12-08. The catalog gives the 6.2 models a `minimal_client_version` of 0.166.0, so a company on an older client sees them listed with the reason and cannot assign them (`CODEX_MIN_CLIENT`). No session has run on the 6.2 models from this kernel.
 
-Sources: Codex hooks and permissions documentation (developers.openai.com/codex/hooks, /codex/permissions), Codex SDK 0.164.0 source (`dist/index.js`: argument construction, binary resolution).
+**Client versions (D97).** The adapter ships with Codex SDK and CLI 0.174.0. A company can run a newer one: `holdco engines update codex` (or Settings → Engines) installs it in the company's `node_modules` and keeps it only if this probe passes on it. What was measured on 0.164.0 and 0.174.0, on Linux, with a local stand-in for the Responses API and no model call:
+
+| Check | 0.164.0 | 0.174.0 |
+|---|---|---|
+| `--strict-config` accepts the generated config | ok | ok, with one deprecation warning (`[features].multi_agent`) |
+| denied path unreadable; write outside the workspace fails; write inside works | ok | ok |
+| `[features].multi_agent = false` alone: subagent tools offered to `gpt-6.1-sol` | **yes** (`spawn_agent` and five more) | **yes** |
+| with `[agents].enabled = false`: subagent tools offered | no | no |
+| PreToolUse hook called before a shell command (`tool_name: "Bash"`, `tool_input.command`) | yes | yes |
+| hook exits 2 with a reason on stderr: the command runs | no | no |
+| hook exits 2 with nothing on stderr: the command runs | **yes** | **yes** |
+
+So `[agents].enabled = false` is written next to `multi_agent`, the kernel's hook never refuses without a reason, and a feature flag is written only if the client lists it (`codex features list`; an unknown key is ignored with a warning, not rejected). The probe fails on any config warning that is not a deprecation.
+
+Sources: Codex hooks and permissions documentation (developers.openai.com/codex/hooks, /codex/permissions), Codex SDK source (`dist/index.js`, 0.164.0 and 0.174.0: argument construction, binary resolution).
 
 ---
 
@@ -82,7 +96,7 @@ Sources: Codex hooks and permissions documentation (developers.openai.com/codex/
 
 ### 3. 확인한 것과 방법
 
-SDK에 들어 있는 Codex CLI 0.164.0 바이너리로 Linux에서 모델 호출 없이 확인했습니다. 결과는 위 표와 같습니다. 차단해야 할 경로는 읽히지 않고, 작업 공간 밖 쓰기는 실패하고, 안쪽 쓰기는 됩니다. **`sandbox_mode`를 함께 쓰면 프로필이 조용히 무시되어 차단해야 할 파일이 읽혔고**, `none` 값은 설정 로드 자체가 실패했습니다. 이전 어댑터에 두 문제가 모두 있었고 지금은 고쳤습니다. 앞의 네 항목은 자동화되어 있습니다. 이 패키지의 `probe()`가 실행하고, CI의 `test/codex.live.test.ts`와 운영자 호스트의 `holdco doctor`가 에이전트 시작 전에 돌립니다.
+SDK에 들어 있는 Codex CLI 바이너리(처음에는 0.164.0, D97부터는 쓰고 있는 버전마다 probe가 다시 확인)로 Linux에서 모델 호출 없이 확인했습니다. 결과는 위 표와 같습니다. 0.164.0과 0.174.0 모두에서 `[features].multi_agent = false`만으로는 하위 에이전트 도구가 빠지지 않아 `[agents].enabled = false`를 함께 기록하고, 훅이 stderr 없이 exit 2로 끝나면 명령이 실행되므로 커널 훅은 항상 사유를 적습니다. 더 새 클라이언트는 `holdco engines update codex`(또는 설정 → 엔진)로 회사에 설치하며, 이 probe를 통과할 때만 유지됩니다. 차단해야 할 경로는 읽히지 않고, 작업 공간 밖 쓰기는 실패하고, 안쪽 쓰기는 됩니다. **`sandbox_mode`를 함께 쓰면 프로필이 조용히 무시되어 차단해야 할 파일이 읽혔고**, `none` 값은 설정 로드 자체가 실패했습니다. 이전 어댑터에 두 문제가 모두 있었고 지금은 고쳤습니다. 앞의 네 항목은 자동화되어 있습니다. 이 패키지의 `probe()`가 실행하고, CI의 `test/codex.live.test.ts`와 운영자 호스트의 `holdco doctor`가 에이전트 시작 전에 돌립니다.
 
 ### 4. 아직 열린 것
 

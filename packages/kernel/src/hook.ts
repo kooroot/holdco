@@ -94,7 +94,8 @@ const explain = (cause: Cause.Cause<unknown>): string => {
 Effect.runPromiseExit(preToolUse).then(
   (exit) => {
     if (Exit.isFailure(exit)) {
-      process.stderr.write(`${explain(exit.cause)}\n`)
+      // never an empty reason: Codex (0.164.0 and 0.174.0, measured) runs the command when a hook exits 2 with nothing on stderr
+      process.stderr.write(`${explain(exit.cause).trim() || "refused by the kernel guard"}\n`)
       process.exit(2)
     }
     process.exit(0)

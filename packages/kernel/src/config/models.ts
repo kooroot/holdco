@@ -10,15 +10,18 @@
  *   reader     junior_reader                              cheapest; parallel reading
  *
  * Model names: Claude aliases are resolved by Claude Code (`opus`, `sonnet`, `haiku`, `fable`).
- * Codex ids: gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna were checked against the CLI's own catalog
- * (`codex debug models`, CLI 0.164.0, 2026-10-26). gpt-6.2-astra, gpt-6.2-sol and gpt-6.1-terra were
- * added 2026-12-08 from OpenAI's pricing page and the Codex repository's model catalog
- * (codex-rs/models-manager/models.json); no session has run on them from this kernel.
+ * Codex ids are the ones the client's own catalog lists (`codex debug models`): CLI 0.164.0 listed
+ * gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna; CLI 0.174.0 (2026-12-08) adds gpt-6.2-sol,
+ * gpt-6.2-astra and gpt-6.1-terra. No session has run on the 6.2 models from this kernel.
  *
- * The defaults stay on models the Codex client this kernel is built against (0.164.0) can run. The
- * 6.2 models need a newer client (CODEX_MIN_CLIENT); they are offered, and refused until it is installed.
+ * The defaults are models the client the adapter ships with can run (a test holds this). A company
+ * on an older client is told which model needs a newer one (CODEX_MIN_CLIENT) instead of being
+ * handed it.
  */
+import { versionAtLeast } from "../engine/client.ts"
 import type { CompanyConfig, EngineId, RoleAssignment } from "./company.ts"
+
+export { versionAtLeast }
 
 export type Slot = "executive" | "producer" | "judge" | "worker" | "reader"
 
@@ -31,10 +34,10 @@ export const MODEL_DEFAULTS: Readonly<Record<EngineId, Readonly<Record<Slot, Rol
     reader: { engine: "claude", model: "haiku" },
   },
   codex: {
-    executive: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
-    producer: { engine: "codex", model: "gpt-6.1-sol", effort: "high" },
-    judge: { engine: "codex", model: "gpt-6-astra", effort: "high" },
-    worker: { engine: "codex", model: "gpt-6.1-sol", effort: "medium" },
+    executive: { engine: "codex", model: "gpt-6.2-sol", effort: "high" },
+    producer: { engine: "codex", model: "gpt-6.2-sol", effort: "high" },
+    judge: { engine: "codex", model: "gpt-6.2-astra", effort: "high" },
+    worker: { engine: "codex", model: "gpt-6.2-sol", effort: "medium" },
     reader: { engine: "codex", model: "gpt-6-luna", effort: "low" },
   },
 }
@@ -65,17 +68,6 @@ export const CODEX_MIN_CLIENT: Readonly<Record<string, string>> = {
   "gpt-6.2-sol": "0.166.0",
 }
 
-/** `have` ≥ `need`, comparing the numeric parts of two versions (a pre-release counts as its release). */
-export const versionAtLeast = (have: string, need: string): boolean => {
-  const parts = (v: string) => (v.split("-")[0] ?? "").split(".").map((n) => Number(n) || 0)
-  const [h, n] = [parts(have), parts(need)]
-  for (let i = 0; i < Math.max(h.length, n.length); i++) {
-    const d = (h[i] ?? 0) - (n[i] ?? 0)
-    if (d !== 0) return d > 0
-  }
-  return true
-}
-
 /**
  * Why the installed Codex client cannot run a model, or undefined when it can. An unknown client
  * version (the adapter is not installed where the kernel looked) refuses nothing.
@@ -83,7 +75,7 @@ export const versionAtLeast = (have: string, need: string): boolean => {
 export const codexClientGap = (model: string, client: string | undefined): string | undefined => {
   const need = CODEX_MIN_CLIENT[model]
   if (need === undefined || client === undefined || versionAtLeast(client, need)) return undefined
-  return `${model} needs Codex client ${need} or later; this company has ${client} (update @openai/codex-sdk in @holdco/engine-codex)`
+  return `${model} needs Codex client ${need} or later; this company has ${client} (holdco engines update codex, or Settings → Engines in the dashboard)`
 }
 
 /** The Codex models to offer: the ones `company.yaml` prices, then the kernel's table. */

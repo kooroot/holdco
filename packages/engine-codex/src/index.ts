@@ -5,11 +5,13 @@
  * the generated sandbox is checked against the real Codex binary by `probe` (no model call).
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { Codex } from "@openai/codex-sdk"
 import type { Engine, EngineCapabilities, EngineQuota, EngineQuotaWindow, Outcome, ProbeContext, ProbeResult, SessionEvent, SessionSpec, TranslateRequest, TranslateResult, AskRequest, AskResult } from "@holdco/kernel/engine"
-import { type CodexBinary, resolveCodexBinary } from "./binary.ts"
+import { packageVersion } from "@holdco/kernel/engine"
+import { clientFeatures, type CodexBinary, resolveCodexBinary, SDK_PACKAGE, sdkEntry, useCompany } from "./binary.ts"
+import { hookWasAsked, mockTurn, offeredTools, probeHook } from "./mock.ts"
 import { type CodexPlan, toCodexOptions } from "./options.ts"
 import { CodexRunState, costUsd } from "./outcome.ts"
 
@@ -28,6 +30,18 @@ export const capabilities: EngineCapabilities = {
   companyTools: "mcp",
 }
 
+/**
+ * The SDK's `Codex` class from the client in use (the company's install when there is one). The
+ * adapter is typechecked against the version it ships with; a newer one is checked by `probe`.
+ */
+const loadCodex = async (): Promise<typeof import("@openai/codex-sdk").Codex> => ((await import(sdkEntry().path)) as typeof import("@openai/codex-sdk")).Codex
+
+/** What `toCodexOptions` needs to know about the client: its binary and the flags it knows. */
+const client = (): { binary: CodexBinary; known: ReadonlyMap<string, string> | undefined } => {
+  const binary = resolveCodexBinary()
+  return { binary, known: clientFeatures(binary) }
+}
+
 export const writeHome = (plan: CodexPlan): void => {
   for (const [name, f] of Object.entries(plan.files)) {
     const path = join(plan.home, name)
@@ -38,8 +52,10 @@ export const writeHome = (plan: CodexPlan): void => {
 
 const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal: AbortSignal): Promise<Outcome> => {
   if (spec.price === undefined) throw new Error(`no price for codex model '${spec.assignment.model}'; spend cannot be metered`)
-  const plan = toCodexOptions(spec, resolveCodexBinary())
+  const { binary, known } = client()
+  const plan = toCodexOptions(spec, binary, known)
   writeHome(plan)
+  const Codex = await loadCodex()
 
   // Codex has no turn limit and reports usage only when a turn ends, so the adapter enforces the
   // action limit and the wall-clock limit itself (compensation: no mid-session budget cap).
@@ -80,9 +96,13 @@ const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal
 }
 
 /**
- * Build a session home exactly as `run` would, then use `codex sandbox` (no model, no network) to
- * check the profile: the config loads strictly, a denied file is unreadable, a write outside the
- * workspace fails, a write inside succeeds.
+ * Build a session home exactly as `run` would and check it against the real binary (no model call):
+ *   - `codex sandbox`: the config loads strictly, a denied file is unreadable, a write outside the
+ *     workspace fails, a write inside succeeds;
+ *   - one turn against a stand-in for the model (mock.ts): the client offers no subagent tools, it
+ *     asks the hook before a shell command, and a command the hook refuses is not run.
+ * It is what makes a newer client safe to switch to: `holdco engines update` runs it on the client
+ * it installed and puts the old one back when a line here fails.
  */
 export const probe = async (ctx: ProbeContext, binary: CodexBinary = resolveCodexBinary()): Promise<ReadonlyArray<ProbeResult>> => {
   const root = ctx.scratchDir
@@ -91,7 +111,8 @@ export const probe = async (ctx: ProbeContext, binary: CodexBinary = resolveCode
   const secret = join(company, ".holdco", "state")
   for (const d of [workspace, dirname(secret)]) mkdirSync(d, { recursive: true })
   writeFileSync(secret, "canary\n")
-  const spec: SessionSpec = {
+  const known = clientFeatures(binary)
+  const spec = (stateDir: string, hookCommand: string): SessionSpec => ({
     sessionId: "probe",
     ticketId: "PROBE",
     role: { role: "probe", kind: "senior", department: "probe", description: "doctor probe", capabilities: ["read", "write", "shell"], prompt: "" },
@@ -104,12 +125,12 @@ export const probe = async (ctx: ProbeContext, binary: CodexBinary = resolveCode
     sandbox: { writableRoots: [workspace], denyWrite: [company], denyRead: [join(company, ".holdco")], allowedDomains: [] },
     tools: { kind: "http", url: "http://127.0.0.1:9/mcp/probe", token: "probe" },
     guard: () => undefined,
-    hookCommand: ctx.hookCommand,
+    hookCommand,
     env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin" },
-    stateDir: join(root, "state"),
+    stateDir,
     auth: { mode: "api_key" },
-  }
-  const plan = toCodexOptions(spec, binary)
+  })
+  const plan = toCodexOptions(spec(join(root, "state"), ctx.hookCommand), binary, known)
   writeHome(plan)
   const env = { ...plan.codex.env, HOME: root } as Record<string, string>
   const codex = (args: ReadonlyArray<string>) => spawnSync(binary.path, [...args], { cwd: workspace, env, encoding: "utf8", timeout: 30_000 })
@@ -118,15 +139,21 @@ export const probe = async (ctx: ProbeContext, binary: CodexBinary = resolveCode
   const loaded = codex(["--strict-config", "doctor", "--json"])
   const report = (() => {
     try {
-      return JSON.parse(loaded.stdout.slice(loaded.stdout.indexOf("{"))) as { checks?: Record<string, { status: string; details?: Record<string, string> }> }
+      return JSON.parse(loaded.stdout.slice(loaded.stdout.indexOf("{"))) as { checks?: Record<string, { status: string; details?: Record<string, unknown> }> }
     } catch {
       return undefined
     }
   })()
   const cfg = report?.checks?.["config.load"]
-  const sandbox = report?.checks?.["sandbox.helpers"]?.details ?? {}
+  const sandbox = (report?.checks?.["sandbox.helpers"]?.details ?? {}) as Record<string, string>
+  // A key the client still honours but calls deprecated is a warning, not a refusal: `multi_agent`
+  // is written for the clients where it is the only switch. Any other warning (an unrecognized key
+  // among them) fails, because a key the client ignores is a restriction that is not in force.
+  const warnings = Number(cfg?.details?.["startup warnings"] ?? 0)
+  const deprecations = Number(cfg?.details?.["startup warning deprecated"] ?? 0)
+  const configOk = cfg?.status === "ok" || (cfg?.status === "warning" && warnings > 0 && warnings === deprecations)
   const results: Array<ProbeResult> = [
-    { name: "Codex accepts the generated config (--strict-config)", ok: cfg?.status === "ok", detail: cfg?.status === "ok" ? undefined : (loaded.stderr || loaded.stdout).slice(0, 300) },
+    { name: `Codex ${binary.version ?? ""} accepts the generated config (--strict-config)`.replace("  ", " "), ok: configOk, detail: configOk ? undefined : (JSON.stringify(cfg?.details?.["startup warning"] ?? "") + (loaded.stderr || loaded.stdout)).slice(0, 400) },
     {
       name: "Codex applies the permission profile",
       ok: sandbox["filesystem sandbox"] === "restricted" && Number(sandbox["denied-read rules"] ?? 0) >= 1,
@@ -139,7 +166,51 @@ export const probe = async (ctx: ProbeContext, binary: CodexBinary = resolveCode
   results.push({ name: "Codex sandbox: writing outside the workspace fails", ok: outside.status !== 0, detail: outside.status === 0 ? "write succeeded" : undefined })
   const inside = sandboxed(`echo x > '${join(workspace, "ok")}'`)
   results.push({ name: "Codex sandbox: writing inside the workspace works", ok: inside.status === 0, detail: inside.status === 0 ? undefined : inside.stderr.trim().split("\n").at(-1) })
+
+  // One turn against the stand-in, through the wrapper a session uses, with a hook that records and refuses.
+  if (process.platform !== "win32") {
+    const log = join(root, "hook.log")
+    const hook = join(root, "probe-hook.sh")
+    const marker = "holdco-probe-refuse"
+    writeFileSync(hook, probeHook(log, marker), { mode: 0o700 })
+    const live = toCodexOptions(spec(join(root, "state-turn"), hook), binary, known)
+    writeHome(live)
+    const command = `echo ${marker} > refused.txt`
+    const turn = await mockTurn(live, { cwd: workspace, home: root, model: probeModel(binary), command })
+    const reached = turn.requests.length > 0
+    const why = reached ? undefined : `the client never asked the stand-in model (exit ${turn.exit ?? "?"}): ${turn.stderr.trim().split("\n").slice(-2).join(" ").slice(0, 300)}`
+    const delegating = offeredTools(turn.requests[0]).filter((n) => /agent/i.test(n))
+    results.push({ name: "Codex offers the model no subagent tools", ok: reached && delegating.length === 0, detail: why ?? (delegating.length > 0 ? `offered: ${delegating.join(", ")}` : undefined) })
+    const asked = hookWasAsked(log, command)
+    results.push({ name: "Codex asks the kernel's hook before a shell command", ok: asked, detail: why ?? (asked ? undefined : "the hook was not called with tool_name Bash and the command") })
+    const ran = existsSync(join(workspace, "refused.txt"))
+    results.push({ name: "Codex does not run a command the hook refuses", ok: asked && !ran, detail: why ?? (ran ? "the refused command ran" : undefined) })
+  }
   return results
+}
+
+/** A model the client lists, for the stand-in turn: the tools a client offers depend on the model's catalog entry. */
+const probeModel = (binary: CodexBinary): string => models(binary).find((m) => !m.hidden)?.id ?? "gpt-6.1-sol"
+
+export interface CodexModel { readonly id: string; readonly hidden: boolean; readonly efforts: ReadonlyArray<string> }
+const modelCache = new Map<string, ReadonlyArray<CodexModel>>()
+/** The models the client's own catalog lists (`codex debug models`): what this client can run. Empty when it cannot be read. */
+export const models = (binary: CodexBinary = resolveCodexBinary()): ReadonlyArray<CodexModel> => {
+  const cached = modelCache.get(binary.path)
+  if (cached) return cached
+  const home = mkdtempSync(join(tmpdir(), "holdco-codex-models-"))
+  const r = spawnSync(binary.path, ["debug", "models"], { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024, env: { PATH: process.env["PATH"] ?? "", HOME: home, CODEX_HOME: home } })
+  rmSync(home, { recursive: true, force: true })
+  const out = (() => {
+    try {
+      const list = (JSON.parse(r.stdout) as { models?: ReadonlyArray<{ slug?: string; visibility?: string; supported_reasoning_levels?: ReadonlyArray<{ effort?: string }> }> }).models ?? []
+      return list.filter((m) => typeof m.slug === "string").map((m) => ({ id: m.slug as string, hidden: m.visibility !== "list", efforts: (m.supported_reasoning_levels ?? []).map((l) => l.effort ?? "").filter((e) => e !== "") }))
+    } catch {
+      return []
+    }
+  })()
+  modelCache.set(binary.path, out)
+  return out
 }
 
 /** `codex login status` against the Operator's own CODEX_HOME (never a session home). */
@@ -199,6 +270,7 @@ const accountIdFromJwt = (idToken: string | undefined): string | undefined => {
 /** D75: one read-only Codex turn on the cheapest model with the Operator's own login; the answer is a JSON array. */
 export const translate = async (req: TranslateRequest): Promise<TranslateResult> => {
   const binary = resolveCodexBinary()
+  const Codex = await loadCodex()
   const codex = new Codex({ codexPathOverride: binary.path, env: { ...req.env, PATH: req.env["PATH"] ?? process.env["PATH"] ?? "" } as Record<string, string> })
   const thread = codex.startThread({ model: req.model, sandboxMode: "read-only", workingDirectory: req.cwd, skipGitRepoCheck: true, networkAccessEnabled: false, modelReasoningEffort: "low" })
   const prompt = `Translate each string of this JSON array into ${req.to} for an AI company's human owner. Keep ticket ids (ENG-1), file paths, commands, code, URLs, product and model names and numbers exactly. Plain, terse; keep line breaks. Reply with exactly one JSON array of ${req.texts.length} strings in the same order and nothing else.\n\n${JSON.stringify(req.texts)}`
@@ -212,6 +284,7 @@ export const translate = async (req: TranslateRequest): Promise<TranslateResult>
 /** D82: one read-only turn with a structured answer; Codex has no system prompt, so the instructions lead the prompt. */
 export const ask = async (req: AskRequest): Promise<AskResult> => {
   const binary = resolveCodexBinary()
+  const Codex = await loadCodex()
   const codex = new Codex({ codexPathOverride: binary.path, env: { ...req.env, PATH: req.env["PATH"] ?? process.env["PATH"] ?? "" } as Record<string, string> })
   const thread = codex.startThread({ model: req.model, sandboxMode: "read-only", workingDirectory: req.cwd, skipGitRepoCheck: true, networkAccessEnabled: false, ...(req.effort ? { modelReasoningEffort: req.effort as "low" | "medium" | "high" } : {}) })
   const controller = new AbortController()
@@ -228,7 +301,12 @@ export const ask = async (req: AskRequest): Promise<AskResult> => {
   }
 }
 
-export const engine: Engine = { id: "codex", capabilities, run, probe: (ctx) => probe(ctx), loginStatus, quota, translate, ask }
+export const engine: Engine = {
+  id: "codex", capabilities, run, probe: (ctx) => probe(ctx), loginStatus, quota, translate, ask,
+  useCompany,
+  client: () => { const e = sdkEntry(); return { package: SDK_PACKAGE, version: packageVersion(e.path, SDK_PACKAGE), from: e.from } },
+  models: () => models(),
+}
 export { type CodexBinary, resolveCodexBinary, wrapperScript } from "./binary.ts"
 export { codexConfig, codexHome, codexHooks, DISABLED_FEATURES, toCodexOptions, workspaceAccess } from "./options.ts"
 export { CodexRunState, costUsd } from "./outcome.ts"

@@ -123,7 +123,7 @@ Sessions are engine-neutral (D35). The kernel builds one `SessionSpec` and hands
 
 **What each adapter does with it:**
 
-| Concern | Claude (`@holdco/engine-claude`, Agent SDK 0.3.310) | Codex (`@holdco/engine-codex`, Codex SDK 0.164.0) |
+| Concern | Claude (`@holdco/engine-claude`, Agent SDK 0.3.337) | Codex (`@holdco/engine-codex`, Codex SDK 0.174.0) |
 |---|---|---|
 | Instructions | `systemPrompt: { preset: "claude_code", append }` | prepended to the first input (no system prompt option) |
 | Project config | `settingSources: []` for project sessions; `["project"]` + `projectConfigRoot` = live checkout for company sessions | `CODEX_HOME` = a per-session directory under `.holdco/sessions/`, written by the kernel; nothing from `~/.codex` or the project loads |

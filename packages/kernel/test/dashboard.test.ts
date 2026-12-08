@@ -11,6 +11,7 @@ import { Store } from "../src/store/store.ts"
 import { appendSessionEvent } from "../src/supervisor/journal.ts"
 import { dashboardToken, startDashboard, type DashboardServer } from "../src/dashboard/server.ts"
 import { readControl } from "../src/supervisor/control.ts"
+import { fakeAdapter, fakeDeps } from "./fake-clients.ts"
 
 const base = mkdtempSync(NodePath.join(tmpdir(), "holdco-dash-"))
 afterAll(() => rmSync(base, { recursive: true, force: true }))
@@ -244,6 +245,39 @@ describe("dashboard", () => {
     expect(st.budget.monthly_usd).toBe(250)
     expect(st.inbox.timeout).toBe("24h")
     expect((await act({ kind: "settings", budget: { monthly_usd: -5 } })).status).toBe(400)
+  })
+  test("engine clients: the newer one is offered, an update is kept only when its checks pass, and a revert goes back", async () => {
+    const root = NodePath.join(base, "engines-co")
+    mkdirSync(NodePath.join(root, ".holdco"), { recursive: true })
+    fakeAdapter(root, "claude", "0.3.337")
+    const deps = fakeDeps({ latest: { "@anthropic-ai/claude-agent-sdk": "0.3.340" }, failing: ["0.3.341"] })
+    const config = Schema.decodeUnknownSync(CompanyConfig)(Bun.YAML.parse(readFileSync(NodePath.join(dir, "company.yaml"), "utf8")))
+    const second = startDashboard({ root, config: () => config, store, now: () => now, saveConfig: () => {}, clientDeps: deps }, 0)
+    const auth = { authorization: `Bearer ${dashboardToken(root)}`, "content-type": "application/json" }
+    const on = async (path: string, body?: Record<string, unknown>) => {
+      const r = await fetch(`http://127.0.0.1:${second.port}${path}`, { ...(body ? { method: "POST", body: JSON.stringify(body) } : {}), headers: auth })
+      return { status: r.status, body: (await r.json()) as Record<string, any> }
+    }
+    const row = async () => ((await on("/api/state")).body.engine_clients.rows as Array<Record<string, unknown>>)[0]
+    try {
+      expect(await row()).toMatchObject({ engine: "claude", version: "0.3.337", from: "adapter", latest: null, update: null })
+      expect((await on("/api/act", { kind: "engine_check" })).body.latest).toEqual({ claude: "0.3.340" })
+      expect(await row()).toMatchObject({ latest: "0.3.340", update: "0.3.340" })
+      const kept = await on("/api/act", { kind: "engine_update", engine: "claude", version: "0.3.340" })
+      expect(kept.body).toMatchObject({ ok: true, from: "0.3.337", to: "0.3.340" })
+      expect(await row()).toMatchObject({ version: "0.3.340", from: "company", shipped: "0.3.337", update: null })
+      // a client the checks refuse: the answer carries the failing line, and the earlier one is still in use
+      const refused = await on("/api/act", { kind: "engine_update", engine: "claude", version: "0.3.341" })
+      expect(refused.status).toBe(400)
+      expect(refused.body.message).toContain("0.3.341 was not kept")
+      expect(refused.body.message).toContain("FAIL")
+      expect(await row()).toMatchObject({ version: "0.3.340", from: "company" })
+      expect((await on("/api/act", { kind: "engine_revert", engine: "claude" })).body).toMatchObject({ ok: true, to: "0.3.337" })
+      expect(await row()).toMatchObject({ version: "0.3.337", from: "adapter", update: "0.3.340" })
+      expect((await on("/api/act", { kind: "engine_update", engine: "codex" })).status).toBe(400) // not configured here
+    } finally {
+      second.close()
+    }
   })
   test("Codex models come from the kernel's table as well as company.yaml; one the installed client cannot run is listed and refused", async () => {
     const base = Schema.decodeUnknownSync(CompanyConfig)(Bun.YAML.parse(readFileSync(NodePath.join(dir, "company.yaml"), "utf8")))

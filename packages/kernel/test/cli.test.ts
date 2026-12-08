@@ -184,7 +184,7 @@ describe("operator commands", () => {
     expect(holdco("roles", "set", "senior@engineering", "claude:opus:high").stdout).toContain("senior@engineering → claude:opus:high")
     const dual = holdco("models", "preset", "dual")
     expect(dual.stdout).toContain("engines.codex added")
-    expect(dual.stdout).toContain("verification    codex:gpt-6-astra:high")
+    expect(dual.stdout).toContain("verification    codex:gpt-6.2-astra:high")
     // a Codex model the kernel's table knows is assigned without a price in company.yaml: the price is written with it
     expect(holdco("models", "set", "verification", "codex:gpt-6.1-terra:high").status).toBe(0)
     expect(readFileSync(NodePath.join(co, "company.yaml"), "utf8")).toMatch(/gpt-6\.1-terra:\n\s+input_per_mtok: 1\n/)

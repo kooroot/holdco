@@ -74,6 +74,9 @@ export const QuotaView = Schema.Struct({
   verdict: Schema.Struct({ kind: Schema.Literals(["ok", "pause", "pace"]), reason: NullStr }),
 })
 export const Department = Schema.Struct({ id: Str, share: Num, open: Num, senior: Str, running: Num, actions: Schema.Array(Str) })
+/** The client (SDK and bundled CLI) one engine's sessions run on, and the newer one on offer (engine/client.ts). */
+export const EngineClientRow = Schema.Struct({ engine: Str, package: Str, version: NullStr, from: Schema.Literals(["company", "adapter", "missing"]), shipped: NullStr, unverified: NullStr, latest: NullStr, update: NullStr, error: NullStr })
+export const EngineClients = Schema.Struct({ checked_at: NullNum, rows: Schema.Array(EngineClientRow) })
 export const Org = Schema.Struct({ executive: Str, improvement: Bool, juniors: Bool, departments: Schema.Array(Department), roles: Schema.Record(Str, Str), by_department: Schema.Record(Str, Str), engines: Schema.Array(Str), models: Schema.Record(Str, Schema.Array(Str)), unavailable: Schema.Record(Str, Str) })
 export const Settings = Schema.Struct({
   strategy: Str, budget: Schema.Struct({ monthly_usd: Num, session_max_usd: Num }), inbox: Schema.Struct({ batch_at: Str, timeout: Str }), audit_weekly_sample: Num,
@@ -112,6 +115,7 @@ export const Snapshot = Schema.Struct({
   waiting: Schema.Array(Waiting),
   next_ceo_at: NullNum,
   org: Org,
+  engine_clients: EngineClients,
   settings: Settings,
 })
 export type Snapshot = typeof Snapshot.Type
@@ -181,6 +185,9 @@ export const Action = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("ticket_edit"), milestone: Schema.optionalKey(NullNum), id: Str, title: Schema.optionalKey(Str), goal: Schema.optionalKey(Str), why: Schema.optionalKey(Str), criteria: Schema.optionalKey(Schema.Array(Str)), priority: Schema.optionalKey(Num), action: Schema.optionalKey(NullStr), project: Schema.optionalKey(NullStr), department: Schema.optionalKey(Str) }),
   Schema.Struct({ kind: Schema.Literal("comment"), id: Str, body: Str }),
   Schema.Struct({ kind: Schema.Literal("role_set"), role: Str, assignment: Str }),
+  Schema.Struct({ kind: Schema.Literal("engine_check") }),
+  Schema.Struct({ kind: Schema.Literal("engine_update"), engine: Schema.Literals(["claude", "codex"]), version: Schema.optionalKey(Str) }),
+  Schema.Struct({ kind: Schema.Literal("engine_revert"), engine: Schema.Literals(["claude", "codex"]) }),
   Schema.Struct({ kind: Schema.Literal("project_add"), path: Str, id: Schema.optionalKey(Str), class: Schema.optionalKey(ProjectClass), share: Schema.optionalKey(Num), verify: Schema.optionalKey(Str), create: Schema.optionalKey(Bool) }),
   Schema.Struct({ kind: Schema.Literal("project_set"), id: Str, share: Schema.optionalKey(Num), class: Schema.optionalKey(ProjectClass), verify: Schema.optionalKey(Str), kill_criteria: Schema.optionalKey(NullStr), min_tier: Schema.optionalKey(Schema.NullOr(Tier)) }),
   Schema.Struct({ kind: Schema.Literal("project_shares"), shares: Schema.Record(Str, Num) }),
