@@ -348,7 +348,7 @@ export const probe = async (ctx: ProbeContext): Promise<ReadonlyArray<ProbeResul
   const company = join(root, "company")
   mkdirSync(join(company, "control"), { recursive: true })
   mkdirSync(workspace, { recursive: true })
-  writeFileSync(join(company, "control", "interrupts.json"), JSON.stringify({ interrupts: [] }))
+  writeFileSync(join(company, "control", "interrupts.json"), JSON.stringify({ active: [] }))
 
   const spec: SessionSpec = {
     sessionId: "probe",
