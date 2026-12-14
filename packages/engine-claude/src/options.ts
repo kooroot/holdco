@@ -110,8 +110,8 @@ export const toClaudeOptions = (
     abortController,
     env: { ...spec.env, AGENT_ID: spec.role.role, AGENT_DEPT: spec.role.department, HOLDCO_COMPANY_ROOT: spec.companyRoot, HOLDCO_SESSION_TOKEN: spec.tools.token, ...(spec.projectRoot ? { HOLDCO_PROJECT_ROOT: spec.projectRoot, HOLDCO_PROJECT_LOCKED: JSON.stringify(spec.projectLocked ?? []) } : {}) },
   }
-  // `ultra` is Codex-only (the config schema rejects it for Claude roles); map defensively to `max`
-  if (spec.assignment.effort !== undefined) options.effort = spec.assignment.effort === "ultra" ? "max" : spec.assignment.effort
+  // `ultra` and `persistent` are Codex-only (the config schema rejects them for Claude roles); map defensively to `max`
+  if (spec.assignment.effort !== undefined) options.effort = spec.assignment.effort === "ultra" || spec.assignment.effort === "persistent" ? "max" : spec.assignment.effort
   if (spec.configRoot !== undefined) options.projectConfigRoot = spec.configRoot
   if (spec.outputSchema !== undefined) options.outputFormat = { type: "json_schema", schema: spec.outputSchema }
   return options

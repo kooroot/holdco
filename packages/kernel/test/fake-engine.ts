@@ -5,7 +5,7 @@
  * role to simulate crashes, rejections and silence.
  */
 import { spawnSync } from "node:child_process"
-import { writeFileSync } from "node:fs"
+import { mkdirSync, writeFileSync } from "node:fs"
 import * as NodePath from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -87,6 +87,23 @@ export const DEFAULT_SCRIPTS: Record<string, Script> = {
     return { report: verdict }
   },
   improvement: async () => ({ report: { ticket: "IMPROVEMENT-CYCLE", status: "nothing_to_do", summary: "no recurring cause", changed_paths: [], assumptions: [], opened_tickets: [] } }),
+}
+
+/** The smoke probe must be completable without an executive or access to other work. */
+export const smokeSenior: Script = async ({ spec, call, git }) => {
+  const t = await call("ticket_get", { id: spec.ticketId }) as { branch: string }
+  for (const [tool, input] of [["ticket_list", {}], ["ticket_get", { id: "ENG-1" }]] as const) {
+    let refused = false
+    try { await call(tool, input) } catch { refused = true }
+    if (!refused) throw new Error(`smoke exposed ${tool} for another ticket`)
+  }
+  const path = "docs/holdco/engineering/smoke.md"
+  mkdirSync(NodePath.dirname(NodePath.join(spec.cwd, path)), { recursive: true })
+  writeFileSync(NodePath.join(spec.cwd, path), "holdco smoke ok\n")
+  git("add", path)
+  git("commit", "-qm", "smoke")
+  await call("ticket_update", { state: "ready_for_verification", note: "one file", branch: t.branch, action: "code.branch" })
+  return {}
 }
 
 export class FakeEngine implements Engine {

@@ -20,6 +20,7 @@ export interface Label {
 export interface Evidence {
   readonly labels: ReadonlyArray<Label>
   readonly rollbacks: number
+  readonly demoted: boolean
   readonly canaryMisses: number
   readonly frozen: boolean
 }
@@ -45,7 +46,7 @@ export const graduationCheck = (
   if (!config.modules.auto_graduation) reasons.push("auto_graduation is off")
   if (action.graduation === "never") reasons.push("action is marked graduation: never")
   if (action.evaluator === undefined) reasons.push("action has no evaluator")
-  if (action.tier === "T0") reasons.push("already at T0")
+  if (action.tier === "T0" && !evidence.demoted) reasons.push("already at T0")
   if (evidence.frozen) reasons.push("graduation is frozen")
   if (labels.length < g.samples) reasons.push(`${labels.length}/${g.samples} labeled samples`)
   if (labels.length > 0 && agreed / labels.length < g.agreement) {
@@ -59,7 +60,7 @@ export const graduationCheck = (
   if (evidence.canaryMisses > 0) reasons.push(`${evidence.canaryMisses} missed canary(ies) in window`)
 
   if (reasons.length > 0) return { eligible: false, reasons }
-  const proposedTier = ORDER[ORDER.indexOf(action.tier) - 1] ?? "T0"
+  const proposedTier = evidence.demoted ? action.tier : ORDER[ORDER.indexOf(action.tier) - 1] ?? "T0"
   return { eligible: true, proposedTier, reasons: [] }
 }
 

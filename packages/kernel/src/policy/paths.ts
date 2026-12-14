@@ -12,6 +12,7 @@ export const LOCKED = [
   "company.yaml",
   ".holdco/",
   "AGENTS.md",
+  ".agents/",
   ".codex/",
   "CONSTITUTION.md",
   "governance/",
@@ -52,6 +53,7 @@ export const HOST_DENY_READ = [
   "~/.npmrc",
   "~/.codex",
   "~/.claude",
+  "~/.gemini",
 ] as const
 
 /**
@@ -98,6 +100,8 @@ export const PROJECT_FIXED_LOCKED = [
   // Codex reads project config and hooks from here when a project is trusted. Sessions run with a
   // kernel-owned CODEX_HOME that trusts nothing, so this is defense in depth, not the only barrier.
   ".codex/",
+  // Antigravity CLI loads workspace hooks and MCP servers from .agents/.
+  ".agents/",
 ] as const
 
 // ── resolution ─────────────────────────────────────────────────────────────

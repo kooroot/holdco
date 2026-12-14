@@ -5,9 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
 import { Schema } from "effect"
+import { changeSettings, commitOperatorFile, describeEdit, inspectEdit, revision } from "../src/config/commit.ts"
 import { CompanyConfig } from "../src/config/company.ts"
 import { addProject, openTicketsFor, parseVerify, ProjectError, removeProject, renderVerify, setProject, setShares } from "../src/config/projects.ts"
-import { scaffold } from "../src/scaffold/scaffold.ts"
+import { renderCompanyYaml, scaffold } from "../src/scaffold/scaffold.ts"
 import { guessVerify, parseSplit } from "../src/cli/wizard.ts"
 import { Store } from "../src/store/store.ts"
 
@@ -15,6 +16,44 @@ const base = mkdtempSync(NodePath.join(tmpdir(), "holdco-projects-"))
 afterAll(() => rmSync(base, { recursive: true, force: true }))
 const repo = (name: string) => { const d = NodePath.join(base, name); mkdirSync(d, { recursive: true }); spawnSync("git", ["init", "-q"], { cwd: d }); return d }
 const now = Date.UTC(2026, 10, 2, 9)
+
+test("recovery preserves a committed DB change and late cleanup cannot erase the next edit (D111)", () => {
+  const dir = NodePath.join(base, "db-committed")
+  const { config } = scaffold({ dir, preset: "solo-dev", github: "tester", kernelVersion: "0.0.0-test" })
+  const path = NodePath.join(dir, "company.yaml")
+  const file = () => readFileSync(path, "utf8")
+  const next = { ...config, budget: { ...config.budget, monthly_usd: config.budget.monthly_usd + 1 } }
+  const changed = renderCompanyYaml(next, "solo-dev")
+  const db = Store.open(dir)
+  try {
+    let resumeWriter: (() => void) | undefined
+    // Hold the final callback to simulate a writer suspended just after SQLite COMMIT.
+    changeSettings(db, config, (value, message, _base, tx) => {
+      resumeWriter = commitOperatorFile(dir, "company.yaml", revision(file()), renderCompanyYaml(value, "solo-dev"), message, tx)
+    }, (publish) => {
+      db.setMeta("decision", "accepted")
+      publish(next, "first edit")
+    })
+    const first = describeEdit(dir)!.id
+    expect(inspectEdit(dir, db, false, first)).toContain("Git after · file after · DB committed")
+    expect(inspectEdit(dir, db, true, first)).toContain("recovered after")
+    expect(file()).toBe(changed)
+    expect(db.getMeta("decision")).toBe("accepted")
+    // Another writer reached Git but never committed its database transaction.
+    commitOperatorFile(dir, "company.yaml", revision(changed), renderCompanyYaml(config, "solo-dev"), "second edit", "abandoned")
+    expect(resumeWriter).toBeDefined()
+    resumeWriter!()
+    // A recovery command which saw the first edit before waiting for SQLite cannot touch its successor.
+    const second = describeEdit(dir)!.id
+    expect(() => inspectEdit(dir, db, true, first)).toThrow("settings edit changed")
+    expect(describeEdit(dir)?.id).toBe(second)
+    expect(file()).toBe(renderCompanyYaml(config, "solo-dev"))
+    expect(inspectEdit(dir, db, false, second)).toContain("second edit · company.yaml · Git after · file after · DB missing")
+    expect(inspectEdit(dir, db, true, second)).toContain("recovered before")
+    expect(file()).toBe(changed)
+    expect(db.getMeta("decision")).toBe("accepted")
+  } finally { db.close() }
+}, 30_000)
 
 describe("scaffold with several projects", () => {
   test("each project keeps its class, share and verify command; shares default to an equal split", () => {
@@ -180,11 +219,44 @@ describe("projects change at any time", () => {
     const t = store.createTicket({ department: "engineering", title: "On two", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "two", state: "triaged", now })
     const v = store.createTicket({ department: "engineering", title: "Verifying on two", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "two", state: "ready_for_verification", now })
     expect(openTicketsFor(store, "two").map((x) => x.id).sort()).toEqual([t.id, v.id].sort())
-    expect(() => removeProject(cfg, store, "two")).toThrow(/2 open tickets/)
-    const gone = removeProject(cfg, store, "two", { force: true })
-    expect(gone.declined.sort()).toEqual([t.id, v.id].sort())
+    let saved = cfg
+    const saveConfig = (next: CompanyConfig) => { saved = next }
+    expect(() => removeProject(cfg, store, "two", { force: false, saveConfig })).toThrow(/2 open tickets/)
+    const declined = removeProject(cfg, store, "two", { force: true, saveConfig })
+    expect(declined.sort()).toEqual([t.id, v.id].sort())
     expect(store.ticket(v.id)?.state).toBe("declined")
-    expect(gone.config.projects.map((p) => p.id)).toEqual(["one"])
-    expect(() => removeProject(gone.config, store, "two")).toThrow(/no project/)
+    expect(saved.projects.map((p) => p.id)).toEqual(["one"])
+    expect(() => removeProject(saved, store, "two", { force: false, saveConfig })).toThrow(/no project/)
+  })
+  test("a failed forced removal restores every ticket and inbox item even after a save error", () => {
+    const cfg = addProject(dir, r.config, { path: b }).config
+    const db = new Store(":memory:")
+    try {
+      const data = { department: "engineering", title: "Work", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "two" }
+      const first = db.createTicket({ ...data, state: "awaiting_approval", now })
+      const pending = db.inboxAdd("t3", first.id, {}, now)
+      const held = db.createTicket({ ...data, state: "blocked", now: now + 1 })
+      const item = db.inboxAdd("recovery", held.id, { action_log: 1 }, now + 1)
+      const before = db.events(first.id)
+      let saves = 0
+      const remove = () => removeProject(cfg, db, "two", { force: true, saveConfig: () => { saves++; throw new Error("commit refused") } })
+      expect(remove).toThrow("decide recovery")
+      expect(saves).toBe(0)
+      expect(db.ticket(first.id)?.state).toBe("awaiting_approval")
+      expect(db.inboxItem(pending)?.status).toBe("open")
+      db.inboxDecide(item, "approved", "inspected", now + 2)
+      const run = db.beginAction({ at: now + 3, actor: "kernel", ticket_id: first.id, action: "deploy.staging", effective_tier: "T3", forced_by: [], inputs: {} })
+      if (!("id" in run)) throw new Error("could not start fixture")
+      expect(remove).toThrow("running session or command")
+      expect(saves).toBe(0)
+      db.finishAction(run.id, { at: now + 4, outputs: {}, undo: {} })
+      expect(remove).toThrow("commit refused")
+      expect(saves).toBe(1)
+      expect(db.events(first.id)).toEqual(before)
+      expect(db.ticket(held.id)?.state).toBe("blocked")
+      expect(db.inboxItem(pending)?.status).toBe("open")
+      removeProject(cfg, db, "two", { force: true, saveConfig: () => {} })
+      expect(db.inboxItem(pending)?.status).toBe("expired")
+    } finally { db.close() }
   })
 })

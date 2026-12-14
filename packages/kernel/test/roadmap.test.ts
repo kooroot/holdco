@@ -24,7 +24,7 @@ const ctx = (): DashboardContext => ({ root: dir, config: () => config, store, n
 const src = () => ({ root: dir, config: () => config, store, now: () => now })
 const mk = (title: string, state: any, project = "shop", milestone: number | null = null) => store.createTicket({ department: "engineering", title, goal: "g", why: "w", done_criteria: ["d"], opened_by: "ceo", project, state, milestone, action: "code.merge.app", now }).id
 const ceo: SessionBinding = { sessionId: "s", ticketId: "CEO-CYCLE", kind: "ceo", department: "executive", role: "ceo", token: "t" }
-const host = (): ToolHost => ({ config, store, now: () => now, delegateStart: async () => "", delegateWait: async () => [], writeReport: () => "" })
+const host = (): ToolHost => ({ config, store, now: () => now, refusal: () => undefined, missedCanary: () => {}, delegateStart: async () => "", delegateWait: async () => [], writeReport: () => "" })
 const tool = (name: string, args: Record<string, unknown>) => (TOOLS.find((t) => t.name === name) as (typeof TOOLS)[number]).run(args, ceo, host())
 const blank: Proposal = { kind: "add_note", summary: "", ticket: "", inbox_id: 0, decision: "", department: "", project: "", title: "", goal: "", criteria: [], priority: 0, note: "" }
 let m1: number, m2: number, m3: number

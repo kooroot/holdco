@@ -3,7 +3,7 @@
  * candidate releases with canary traffic, promotion and withdrawal, and the replay gate.
  * Scripted engine, real git, real MCP.
  */
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -11,10 +11,20 @@ import * as NodePath from "node:path"
 import { Schema } from "effect"
 import { CANARY_SAMPLE_DEFAULTS, CompanyConfig } from "../src/config/company.ts"
 import { renderCompanyYaml, scaffold } from "../src/scaffold/scaffold.ts"
-import { HeldForRecovery, Store } from "../src/store/store.ts"
+import { HeldForRecovery, statementHash, Store } from "../src/store/store.ts"
+import { commandVersion } from "../src/supervisor/artifacts.ts"
+import { approvalKey, executorVersion } from "../src/supervisor/authorization.ts"
+import { decideInbox, reconcilePayments, rollback } from "../src/supervisor/decisions.ts"
+import { receiptSummary } from "../src/supervisor/receipts.ts"
+import { grade } from "../src/supervisor/audit.ts"
 import { Supervisor } from "../src/supervisor/supervisor.ts"
-import { executorEnv, mergeViaGithub, renderArgv, runAsync, runExecutor, undoAction } from "../src/supervisor/executors.ts"
-import { FakeEngine } from "./fake-engine.ts"
+import { clear, raise, readControl } from "../src/supervisor/control.ts"
+import { latestReleaseTag } from "../src/supervisor/org.ts"
+import { executorEnv, mergeViaGithub, renderArgv, runAsync, runExecutor, prepareUndo } from "../src/supervisor/executors.ts"
+import { DEFAULT_SCRIPTS, FakeEngine } from "./fake-engine.ts"
+
+// Each case builds a real company with multiple Git repositories and starts child processes.
+setDefaultTimeout(30_000)
 
 const base = mkdtempSync(NodePath.join(tmpdir(), "holdco-rel-"))
 afterAll(() => rmSync(base, { recursive: true, force: true }))
@@ -43,6 +53,10 @@ const company = (name: string, patch: (c: Record<string, unknown>) => void = () 
   ;(raw["policy"] as Record<string, Record<string, unknown>>)["inbox"] = { batch_at: "09:00", timeout: "48h" }
   ;((raw["policy"] as Record<string, Record<string, unknown>>)["executive"] as Record<string, unknown>)["ceo_cycle"] = "2m"
   patch(raw)
+  if ((raw["executors"] as Record<string, unknown>)?.["data.buy"]) {
+    writeFileSync(NodePath.join(app, "receipt.sh"), `test -f "$1" || exit 1
+printf '{"key":"%s","id":"purchase-%s","amount_usd":20,"kind":"charge"}' "$HOLDCO_IDEMPOTENCY_KEY" "$1"`)
+  }
   const config = Schema.decodeUnknownSync(CompanyConfig)(raw)
   writeFileSync(NodePath.join(dir, "company.yaml"), renderCompanyYaml(config, preset))
   git(dir, "config", "user.email", "t@t")
@@ -53,12 +67,18 @@ const company = (name: string, patch: (c: Record<string, unknown>) => void = () 
   return { dir, app, config }
 }
 
+const bindImprovement = (dir: string, store: Store, id: string) => {
+  store.db.run("UPDATE tickets SET branch = ? WHERE id = ?", ["imp/IMP-X", id])
+  const ticket = store.ticket(id)!
+  store.setSubject(id, { base_sha: git(dir, "rev-parse", "r0^{commit}"), commit_sha: git(dir, "rev-parse", ticket.branch!), action: ticket.action, project: ticket.project, statement: statementHash(ticket) })
+}
+
 const makeSupervisor = (c: ReturnType<typeof company>, engine: FakeEngine, clock: { now: number }, second?: FakeEngine, env: Record<string, string> = {}) => {
   const store = new Store(":memory:")
   const sent: Array<string> = []
   const engines = new Map<"claude" | "codex", FakeEngine>([["claude", engine]])
   if (second) engines.set("codex", second)
-  const sup = new Supervisor({ companyRoot: c.dir, config: c.config, engines, store, now: () => clock.now, notifier: { send: async (s, t) => void sent.push(`${s}: ${t}`), heartbeat: async () => {} }, env: { PATH: process.env["PATH"], HOME: base, ANTHROPIC_API_KEY: "x", OPENAI_API_KEY: "y", ...env }, log: () => {} })
+  const sup = new Supervisor({ companyRoot: c.dir, config: c.config, engines, store, now: () => clock.now, random: () => 0.5, notifier: { send: async (s, t) => void sent.push(`${s}: ${t}`), heartbeat: async () => {} }, env: { PATH: process.env["PATH"], HOME: base, ANTHROPIC_API_KEY: "x", OPENAI_API_KEY: "y", ...env }, log: () => {} })
   return { sup, store, sent }
 }
 
@@ -68,6 +88,31 @@ const cycle = async (sup: Supervisor, clock: { now: number }, ticks = 8, stepMs 
     await sup.tick()
     await sup.drain()
   }
+}
+
+const paidActions = (raw: Record<string, unknown>) => {
+  ;(raw["envelopes"] as Array<Record<string, unknown>>).push({ id: "data", scope: "data", limit: 30, unit: "usd", period: "monthly", on_exceed: "escalate_t2" })
+  const common = { department: "engineering", tier: "T1", evaluator: "engineering.md#app", envelope: "data", gates: [], graduation: "never" }
+  ;(raw["actions"] as Array<Record<string, unknown>>).push({ ...common, id: "data.buy", max_cost_usd: 20 }, { ...common, id: "data.variable" }, { ...common, id: "data.manual", max_cost_usd: 20 })
+  const cmd = { command: ["touch", "{ticket}"], receipt: ["sh", "./receipt.sh", "{ticket}"], cwd: "project" }
+  raw["executors"] = { "data.buy": cmd }
+}
+
+const rehearsal = (raw: Record<string, unknown>, script = `
+  case "$HOLDCO_ROLLBACK_PHASE" in
+    apply) cp "$HOLDCO_ROLLBACK_FIXTURE" "$HOME/backup" && echo changed > "$HOLDCO_ROLLBACK_FIXTURE" ;;
+    undo) mv "$HOME/backup" "$HOLDCO_ROLLBACK_FIXTURE" ;;
+  esac`) => {
+  const project = (raw["projects"] as Array<Record<string, unknown>>)[0]!
+  project["checks"] = { "rollback-tested": ["sh", "-c", script] }
+}
+
+const verifiedTicket = (c: ReturnType<typeof company>, store: Store, action: string, now: number) => {
+  const t = store.createTicket({ department: "engineering", title: "Run " + action, goal: "deliver", why: "requested", done_criteria: ["delivered"], opened_by: "operator", project: "app", state: "verified", action, now })
+  const version = executorVersion(c.config, t, c.dir, process.env)
+  store.setSubject(t.id, { ...(version && { executor_version: version }), base_sha: git(c.app, "rev-parse", "main"), commit_sha: "", action: t.action, project: t.project, statement: statementHash(t) })
+  store.addVerdict({ ticket_id: t.id, session_id: "judge", at: now, verdict: "approve", overall: 4, confidence: "high", payload: { gates: [] } })
+  return t
 }
 
 const seniorScript = (action: string) => async ({ spec, call, git }: { spec: { cwd: string; ticketId: string }; call: (t: string, a: Record<string, unknown>) => Promise<unknown>; git: (...a: Array<string>) => string }) => {
@@ -87,7 +132,7 @@ describe("executors (D50)", () => {
     expect(Object.keys(env).sort()).toEqual(["DEPLOY_TOKEN", "HOME", "PATH"])
   })
 
-  test("runExecutor records the JSON result, builds the undo from {previous}, and undoAction runs it", async () => {
+  test("runExecutor records the JSON result, builds the undo from {previous}, and the recorded undo runs it", async () => {
     const dir = NodePath.join(base, "exec")
     mkdirSync(dir)
     writeFileSync(NodePath.join(dir, "deploy.sh"), '#!/bin/sh\necho "deployed $1 for $2 with ${DEPLOY_TOKEN:-none}" > state.txt\necho \'{"previous": "v0"}\'\n', { mode: 0o755 })
@@ -98,16 +143,17 @@ describe("executors (D50)", () => {
     expect(readFileSync(NodePath.join(dir, "state.txt"), "utf8")).toBe("deployed t/ENG-1 for ENG-1 with tok\n")
     expect((r.outputs["result"] as Record<string, unknown>)["previous"]).toBe("v0")
     expect(r.undo).toMatchObject({ kind: "executor-undo", argv: ["./undo.sh", "v0"] })
-    const u = undoAction(r.undo, { PATH: process.env["PATH"] })
+    const u = await prepareUndo(r.undo, { PATH: process.env["PATH"] })("undo:1")
     expect(u.ok).toBe(true)
     expect(readFileSync(NodePath.join(dir, "state.txt"), "utf8")).toBe("rolled back to v0\n")
     const bad = await runExecutor({ executor: { command: ["./missing.sh"] }, action: "x", cwd: dir, placeholders: { ticket: "T" }, env: { PATH: process.env["PATH"] } })
     expect(bad.ok).toBe(false)
-    expect(undoAction({}, {}).ok).toBe(false)
+    expect(() => prepareUndo({}, {})).toThrow("no recorded undo")
   })
 
   test("the supervisor runs a declared executor after Verification for a T1 action; a failing one rejects the ticket", async () => {
     const c = company("deploy", (raw) => {
+      rehearsal(raw)
       ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.staging", department: "engineering", tier: "T1", evaluator: "engineering.md#app", gates: ["verification-approved", "rollback-tested"], graduation: "auto" })
       raw["executors"] = { "deploy.staging": { command: ["sh", "./deploy.sh", "{branch}", "{deliverable}"], cwd: "project", env: ["DEPLOY_TOKEN"], undo: ["sh", "./deploy.sh", "rollback", "{previous}"] } }
     })
@@ -128,7 +174,10 @@ describe("executors (D50)", () => {
     expect(t.state).toBe("done")
     expect(readFileSync(NodePath.join(c.app, "deployed.txt"), "utf8")).toBe(`t/${id} dist/app.tgz tok\n`)
     const log = store.actionLog(store.actionsSince(0).find((a) => a.action === "deploy.staging")!.id)!
-    expect(JSON.parse(log.undo)).toMatchObject({ kind: "executor-undo", argv: ["sh", "./deploy.sh", "rollback", "v1"] })
+    const undo = JSON.parse(log.undo)
+    expect(undo.kind).toBe("executor-undo")
+    expect(undo.argv[1]).toContain("/.holdco/artifacts/")
+    expect(undo.argv.slice(2)).toEqual(["rollback", "v1"])
     expect(sent.some((s) => s.includes(`${id} done`))).toBe(true)
     expect(store.inboxOpen().some((i) => i.kind === "manual_action")).toBe(false)
 
@@ -140,6 +189,197 @@ describe("executors (D50)", () => {
     const events = store.events(id2).map((e) => `${e.to_state}:${e.note ?? ""}`)
     expect(events.some((e) => e.startsWith("rejected:executor failed") && e.includes("exited 3"))).toBe(true)
     await sup.stop()
+  })
+
+  test("a project pause holds verified and already approved effects until resume", async () => {
+    const c = company("pause-effects", (raw) => {
+      ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.staging", department: "engineering", tier: "T1", evaluator: "engineering.md#app", gates: ["verification-approved"], graduation: "auto" })
+      raw["executors"] = { "deploy.staging": { command: ["touch", "{ticket}"], cwd: "project" } }
+    })
+    const clock = { now: Date.UTC(2026, 10, 7, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock)
+    try {
+      await sup.boot()
+      const paused = { ...c.config, projects: c.config.projects.map((p) => ({ ...p, paused: true })) }
+      writeFileSync(NodePath.join(c.dir, "company.yaml"), renderCompanyYaml(paused, "solo-dev"))
+      for (const pending of [false, true]) {
+        const t = verifiedTicket(c, store, "deploy.staging", clock.now)
+        if (pending) {
+          store.transition(t.id, "awaiting_approval", "kernel", "T3", clock.now, { approval_stage: "inbox" })
+          store.setMeta(`approval:${t.id}`, approvalKey(c.config, t, store.subject(t.id)?.executor_version))
+          store.inboxDecide(store.inboxAdd("t3", t.id, {}, clock.now), "approved", "yes", clock.now)
+        }
+      }
+      await cycle(sup, clock, 2)
+      expect(store.ticket("ENG-1")?.state).toBe("verified")
+      expect(store.ticket("ENG-2")?.state).toBe("awaiting_approval")
+      expect(store.actionsSince(0)).toHaveLength(0)
+      const { snapshot } = await import("../src/dashboard/api.ts")
+      const view = snapshot({ root: c.dir, config: () => sup.config, store, now: () => clock.now, saveConfig: () => {} })
+      expect(view.waiting.map((w) => w.on)).toEqual(["project_paused", "project_paused"])
+      const next = { ...c.config, projects: c.config.projects.map((p) => ({ ...p, paused: false })) }
+      writeFileSync(NodePath.join(c.dir, "company.yaml"), renderCompanyYaml(next, "solo-dev"))
+      await cycle(sup, clock, 2)
+      expect(store.actionsSince(0)).toHaveLength(2)
+      for (const id of ["ENG-1", "ENG-2"]) {
+        expect(existsSync(NodePath.join(c.app, id))).toBe(true)
+        expect(store.ticket(id)?.state).toBe("done")
+      }
+    } finally { await sup.stop() }
+  })
+
+  test("an approval for one command cannot authorize a different target", async () => {
+    const c = company("command-approval", (raw) => {
+      ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.protected", department: "engineering", tier: "T3", evaluator: "engineering.md#app", gates: ["verification-approved"], graduation: "never" })
+      raw["executors"] = { "deploy.protected": { command: ["touch", "first"], cwd: "project" } }
+    })
+    const clock = { now: Date.UTC(2026, 10, 7, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine(), clock)
+    try {
+      await sup.boot()
+      const t = verifiedTicket(c, store, "deploy.protected", clock.now)
+      const waiting = () => store.inboxOpen().find((i) => i.ticket_id === t.id && i.kind === "t3")!
+      await cycle(sup, clock, 4)
+      const first = waiting()
+      store.inboxDecide(first.id, "approved", "only first", clock.now)
+      const changed = { ...c.config, executors: { "deploy.protected": { command: ["touch", "second"], cwd: "project" as const } } }
+      writeFileSync(NodePath.join(c.dir, "company.yaml"), renderCompanyYaml(changed, "solo-dev"))
+      await cycle(sup, clock, 5)
+      expect(store.actionsSince(0)).toHaveLength(0)
+      expect(existsSync(NodePath.join(c.app, "first"))).toBe(false)
+      expect(existsSync(NodePath.join(c.app, "second"))).toBe(false)
+      expect(waiting().id).toBeGreaterThan(first.id)
+      store.inboxDecide(waiting().id, "approved", "new target reviewed", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(t.id)?.state).toBe("done")
+      expect(existsSync(NodePath.join(c.app, "second"))).toBe(true)
+    } finally { await sup.stop() }
+  })
+
+  test("approval binds the bytes at the configured path and undo uses the archived script", async () => {
+    const c = company("same-argv", (raw) => {
+      ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.pinned", department: "engineering", tier: "T3", evaluator: "engineering.md#app", gates: [], graduation: "never" })
+      raw["executors"] = { "deploy.pinned": { command: ["sh", "apply.sh"], undo: ["sh", "undo.sh"] } }
+    })
+    const apply = NodePath.join(c.app, "apply.sh")
+    const undo = NodePath.join(c.app, "undo.sh")
+    const effect = NodePath.join(c.app, "effect")
+    writeFileSync(apply, "echo original > effect")
+    writeFileSync(undo, "echo reverted > effect")
+    const clock = { now: Date.UTC(2026, 10, 7, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine(), clock)
+    try {
+      await sup.boot()
+      const t = verifiedTicket(c, store, "deploy.pinned", clock.now)
+      const waiting = () => store.inboxOpen().find((i) => i.ticket_id === t.id && i.kind === "t3")!
+      await cycle(sup, clock, 4)
+      const first = waiting()
+      store.inboxDecide(first.id, "approved", "original", clock.now)
+      writeFileSync(apply, "echo replacement > effect")
+      const changed = executorVersion(c.config, t, c.dir, process.env)
+      expect(store.getMeta(`approval:${t.id}`)).not.toBe(approvalKey(c.config, t, changed))
+      await cycle(sup, clock, 5)
+      expect(existsSync(effect)).toBe(false)
+      expect(waiting().id).toBeGreaterThan(first.id)
+      store.inboxDecide(waiting().id, "approved", "replacement", clock.now)
+      await cycle(sup, clock, 1)
+      expect(readFileSync(effect, "utf8").trim()).toBe("replacement")
+      writeFileSync(undo, "echo unexpected > effect")
+      await rollback({ root: c.dir, store }, store.actionsSince(0)[0]!.id, "restore", clock.now)
+      expect(readFileSync(effect, "utf8").trim()).toBe("reverted")
+    } finally { await sup.stop() }
+  })
+
+  test("USD starts reserve their maximum before the next action, including in-flight commands", async () => {
+    const c = company("usd", paidActions)
+    const clock = { now: Date.UTC(2026, 10, 7, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine({}), clock)
+    try {
+      await sup.boot()
+      const first = verifiedTicket(c, store, "data.buy", clock.now)
+      const second = verifiedTicket(c, store, "data.buy", clock.now)
+      const unknown = verifiedTicket(c, store, "data.variable", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(first.id)?.state).toBe("done")
+      expect(existsSync(NodePath.join(c.app, first.id))).toBe(true)
+      expect(store.envelopeUsage(0, clock.now)).toEqual([{ at: clock.now, action: "data.buy", envelope: "data", amount_usd: 20 }])
+      for (const id of [second.id, unknown.id]) {
+        expect(store.ticket(id)?.state).toBe("awaiting_approval")
+        expect(store.getMeta(`tier:${id}`)).toBe("T3")
+        expect(existsSync(NodePath.join(c.app, id))).toBe(false)
+      }
+      await cycle(sup, clock, 4)
+      const pending = store.inboxOpen().find((i) => i.ticket_id === second.id && i.kind === "t3")!
+      expect(pending.payload["proposal"]).toMatchObject({ expected_cost: "Up to USD 20 per execution (data)" })
+      expect(store.inboxOpen().find((i) => i.ticket_id === unknown.id)?.payload["proposal"]).toMatchObject({ expected_cost: expect.stringContaining("unknown") })
+      store.inboxDecide(pending.id, "approved", "at USD 20", clock.now)
+      const next = { ...c.config, actions: c.config.actions.map((a) => a.id === "data.buy" ? { ...a, max_cost_usd: 25 } : a) }
+      writeFileSync(NodePath.join(c.dir, "company.yaml"), renderCompanyYaml(next, "solo-dev"))
+      await cycle(sup, clock, 1)
+      expect(store.events(second.id).some((ev) => ev.note?.includes("charge changed"))).toBe(true)
+      expect(existsSync(NodePath.join(c.app, second.id))).toBe(false)
+      expect(store.envelopeUsage(0, clock.now)).toHaveLength(1)
+    } finally { await sup.stop() }
+  })
+
+  test("manual USD actions reserve funds while open, release on rejection and charge once on confirmation", async () => {
+    const c = company("manual-price", paidActions)
+    const clock = { now: Date.UTC(2026, 10, 7, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock)
+    const { act } = await import("../src/dashboard/api.ts")
+    const ctx = { root: c.dir, config: () => sup.config, store, now: () => clock.now, saveConfig: () => {} }
+    const charges = () => store.envelopeUsage(0, clock.now).map((r) => r.amount_usd)
+    try {
+      await sup.boot()
+      const manual = verifiedTicket(c, store, "data.manual", clock.now)
+      const other = verifiedTicket(c, store, "data.buy", clock.now)
+      await cycle(sup, clock, 1)
+      const open = store.inboxOpen().find((i) => i.ticket_id === manual.id && i.kind === "manual_action")!
+      expect(charges()).toEqual([20])
+      expect(store.ticket(other.id)?.state).toBe("awaiting_approval")
+      expect(existsSync(NodePath.join(c.app, other.id))).toBe(false)
+      await act(ctx, { kind: "inbox", id: open.id, decision: "rejected" })
+      expect(charges()).toEqual([])
+      const second = verifiedTicket(c, store, "data.manual", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(manual.id)?.state).toBe("declined")
+      const accepted = store.inboxOpen().find((i) => i.ticket_id === second.id && i.kind === "manual_action")!
+      await expect(act(ctx, { kind: "inbox", id: accepted.id, decision: "approved" })).rejects.toThrow("receipt")
+      expect(store.inboxItem(accepted.id)?.status).toBe("open")
+      await act(ctx, { kind: "inbox", id: accepted.id, decision: "approved", receipt: { id: "manual-1", amount_usd: 16.45 } })
+      expect(charges()).toEqual([16.45])
+      expect(store.actionsSince(0)).toHaveLength(1)
+      await cycle(sup, clock, 2)
+      expect(charges()).toEqual([16.45])
+      expect(store.ticket(second.id)?.state).toBe("done")
+    } finally { await sup.stop() }
+  })
+
+  test("a COO-approved USD overage still stops at the company monthly limit", async () => {
+    const c = company("usd-coo", (raw) => {
+      ;(raw["projects"] as Array<Record<string, unknown>>).splice(1)
+      ;((raw["policy"] as Record<string, Record<string, unknown>>)["executive"] as Record<string, unknown>)["canary_rate"] = 0.01
+      paidActions(raw)
+    }, "full")
+    const clock = { now: Date.UTC(2026, 10, 7, 9) }
+    const coo = new FakeEngine({ coo: async (ctx) => {
+      const review = await DEFAULT_SCRIPTS["coo"]!(ctx)
+      store.logAction({ at: clock.now, actor: "operator", ticket_id: null, action: "other.buy", effective_tier: "T3", forced_by: [], inputs: { envelope: "other", amount_usd: 170 }, outputs: {}, undo: {} })
+      return review
+    } }, 0.1, "codex")
+    const { sup, store } = makeSupervisor(c, new FakeEngine(), clock, coo)
+    try {
+      await sup.boot()
+      store.logAction({ at: clock.now, actor: "operator", ticket_id: null, action: "data.buy", effective_tier: "T1", forced_by: [], inputs: { envelope: "data", amount_usd: 20 }, outputs: {}, undo: {} })
+      const t = verifiedTicket(c, store, "data.buy", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.getMeta(`tier:${t.id}`)).toBe("T2")
+      await cycle(sup, clock, 5)
+      expect(store.proposal(t.id)?.review).toMatchObject({ decision: "concur" })
+      expect(store.getMeta(`tier:${t.id}`)).toBe("T3")
+      expect(store.inboxOpen().some((i) => i.ticket_id === t.id && i.kind === "t3")).toBe(true)
+      expect(existsSync(NodePath.join(c.app, t.id))).toBe(false)
+    } finally { await sup.stop() }
   })
 
   test("an action with no executor still reaches the Operator as manual_action", async () => {
@@ -163,6 +403,229 @@ describe("executors (D50)", () => {
     expect(store.ticket(id)?.state).toBe("done")
     await sup.stop()
   })
+})
+
+describe("provider receipts (D108)", () => {
+  const purchase = (name: string) => {
+    const c = company(name, (raw) => {
+      paidActions(raw)
+      raw["executors"] = { "data.buy": { cwd: "project", command: ["sh", "./provider.sh", "charge"], undo: ["sh", "./provider.sh", "refund"], receipt: ["sh", "./lookup.sh"] } }
+    })
+    writeFileSync(NodePath.join(c.app, "provider.sh"), `set -eu
+test "$1" = refund || test "$HOLDCO_MAX_COST_USD" = 20
+test "$1" != refund || test "$HOLDCO_CHARGE_ID" = payment-42
+echo "$HOLDCO_IDEMPOTENCY_KEY" >> "$1.calls"
+if test -e "$1.key"; then
+  test "$(cat "$1.key")" = "$HOLDCO_IDEMPOTENCY_KEY"
+else
+  printf %s "$HOLDCO_IDEMPOTENCY_KEY" > "$1.key"
+  echo "$1:$HOLDCO_IDEMPOTENCY_KEY" >> ledger
+fi
+`)
+    writeFileSync(NodePath.join(c.app, "lookup.sh"), `set -eu
+kind="$HOLDCO_RECEIPT_KIND"
+test "$(cat "$kind.key")" = "$HOLDCO_IDEMPOTENCY_KEY"
+if test -f delay; then touch "$kind.lookup"; sleep 1; exit 1; fi
+if test -f wrong; then echo '{"id":"wrong","key":"other","amount_usd":1,"kind":"charge"}'; exit 0; fi
+if test "$kind" = refund; then
+  ref=refund-42; amount=12.75; original="$HOLDCO_CHARGE_ID"
+  if test -f partial; then amount=10; fi
+  if test -f another; then original=payment-99; fi
+  if test -f reused; then ref=payment-42; fi
+  printf '{"id":"%s","charge_id":"%s","amount_usd":%s,"kind":"refund","key":"%s"}' "$ref" "$original" "$amount" "$HOLDCO_IDEMPOTENCY_KEY"
+else
+  amount=12.75
+  if test -f excess; then amount=25; fi
+  printf '{"id":"payment-42","amount_usd":%s,"kind":"charge","key":"%s"}' "$amount" "$HOLDCO_IDEMPOTENCY_KEY"
+fi
+`)
+    return c
+  }
+
+  test("a partial, unrelated or reused refund never credits the ledger or reruns the reversal", async () => {
+    const c = purchase("wrong-refund")
+    const clock = { now: Date.now() }
+    const { sup, store } = makeSupervisor(c, new FakeEngine(), clock)
+    const local = (name: string) => NodePath.join(c.app, name)
+    const ledger = () => readFileSync(local("ledger"), "utf8").trim().split("\n")
+    try {
+      await sup.boot()
+      const t = verifiedTicket(c, store, "data.buy", clock.now)
+      await cycle(sup, clock, 1)
+      const log = store.actionsSince(0).find((a) => a.ticket_id === t.id)!
+      const ctx = { root: c.dir, store }
+      for (const [bad, reason] of [["partial", "full amount"], ["another", "original charge"], ["reused", "already recorded"]] as const) {
+        writeFileSync(local(bad), "")
+        await expect(rollback(ctx, log.id, "refund it", clock.now)).rejects.toThrow(reason)
+        expect(store.actionLog(log.id)?.rolled_back).toBe(0)
+        expect(store.envelopeUsage(0, clock.now)[0]?.amount_usd).toBe(12.75)
+        expect(store.ticket(t.id)?.state).toBe("done")
+        rmSync(local(bad))
+      }
+      expect(readFileSync(local("refund.calls"), "utf8").trim().split("\n")).toHaveLength(1)
+      expect(await reconcilePayments(c.dir, store, process.env, () => clock.now)).toHaveLength(0)
+      expect(store.ticket(t.id)?.state).toBe("rolled_back")
+      expect(store.envelopeUsage(0, clock.now)[0]?.amount_usd).toBe(0)
+      expect(ledger()).toHaveLength(2)
+      // Deliberately replay both requests against this test provider. The kernel itself never retries them.
+      for (const kind of ["charge", "refund"]) {
+        const key = readFileSync(local(kind + ".key"), "utf8")
+        const repeated = spawnSync("sh", ["provider.sh", kind], { cwd: c.app, env: { PATH: "/usr/bin:/bin", HOLDCO_IDEMPOTENCY_KEY: key, HOLDCO_MAX_COST_USD: "20", HOLDCO_CHARGE_ID: "payment-42" } })
+        expect(repeated.status).toBe(0)
+      }
+      expect(ledger()).toHaveLength(2)
+      expect(receiptSummary(store)).toHaveLength(2)
+    } finally { await sup.stop() }
+  })
+
+  test("a failed undo preflight does not consume the refund key or launch a command", async () => {
+    const c = purchase("refund-prepare")
+    const clock = { now: Date.now() }
+    const { sup, store } = makeSupervisor(c, new FakeEngine(), clock)
+    try {
+      await sup.boot()
+      const t = verifiedTicket(c, store, "data.buy", clock.now)
+      await cycle(sup, clock, 1)
+      const log = store.actionsSince(0).find((a) => a.ticket_id === t.id)!
+      const ctx = { root: c.dir, store }
+      const undo = JSON.parse(store.actionLog(log.id)!.undo)
+      const original = undo.argv[1] as string
+      const archived = readFileSync(original)
+      rmSync(original)
+      try {
+        await expect(rollback(ctx, log.id, "refund", clock.now)).rejects.toThrow()
+        expect(receiptSummary(store).map((r) => r.kind)).toEqual(["charge"])
+        expect(existsSync(NodePath.join(c.app, "refund.calls"))).toBe(false)
+      } finally { writeFileSync(original, archived, { mode: 0o500 }) }
+      expect(await rollback(ctx, log.id, "refund", clock.now)).toBe("data.buy")
+      expect(store.ticket(t.id)?.state).toBe("rolled_back")
+      expect(store.envelopeUsage(0, clock.now)[0]?.amount_usd).toBe(0)
+    } finally { await sup.stop() }
+  })
+
+  test("a confirmed charge remains refundable after declining an unknown delivery", async () => {
+    const c = purchase("refund-declined")
+    const clock = { now: Date.now() }
+    const { sup, store } = makeSupervisor(c, new FakeEngine(), clock)
+    const ctx = { root: c.dir, config: () => sup.config, store, saveConfig: () => {} }
+    const wrong = NodePath.join(c.app, "wrong")
+    try {
+      await sup.boot()
+      writeFileSync(wrong, "")
+      const t = verifiedTicket(c, store, "data.buy", clock.now)
+      await cycle(sup, clock, 1)
+      const pending = store.inboxOpen().find((i) => i.kind === "recovery")!
+      const log = store.actionsSince(0).find((a) => a.ticket_id === t.id)!
+      rmSync(wrong)
+      expect(await reconcilePayments(c.dir, store, process.env, () => clock.now)).toEqual([])
+      await decideInbox(ctx, pending.id, "rejected", "not delivered", clock.now)
+      expect(store.ticket(t.id)?.state).toBe("declined")
+      expect(existsSync(NodePath.join(c.app, "refund.calls"))).toBe(false)
+      expect(store.envelopeUsage(0, clock.now)[0]?.amount_usd).toBe(12.75)
+      expect(await rollback(ctx, log.id, "explicit refund", clock.now)).toBe("data.buy")
+      expect(store.actionLog(log.id)?.rolled_back).toBe(1)
+      expect(store.ticket(t.id)?.state).toBe("declined")
+      expect(store.envelopeUsage(0, clock.now)[0]?.amount_usd).toBe(0)
+    } finally { await sup.stop() }
+  })
+
+  test("an unconfirmed payment holds its reservation until the original provider proof arrives", async () => {
+    const c = purchase("receipts")
+    const clock = { now: Date.UTC(2026, 10, 7, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine({}), clock)
+    const ctx = { root: c.dir, config: () => sup.config, store, saveConfig: () => {} }
+    const wrong = NodePath.join(c.app, "wrong")
+    try {
+      await sup.boot()
+      writeFileSync(wrong, "")
+      const ticket = verifiedTicket(c, store, "data.buy", clock.now)
+      await cycle(sup, clock, 1)
+      const pending = store.inboxOpen().find((i) => i.kind === "recovery")!
+      expect(store.ticket(ticket.id)?.state).toBe("blocked")
+      expect(store.envelopeUsage(clock.now + 1, clock.now + 10)[0]?.amount_usd).toBe(20)
+      await expect(decideInbox(ctx, pending.id, "approved", "without a receipt", clock.now)).rejects.toThrow("unconfirmed charge")
+      expect(await reconcilePayments(c.dir, store, process.env, () => clock.now)).toHaveLength(1)
+      rmSync(wrong)
+      expect(await reconcilePayments(c.dir, store, process.env, () => clock.now)).toHaveLength(0)
+      expect(store.envelopeUsage(0, clock.now)[0]?.amount_usd).toBe(12.75)
+      await decideInbox(ctx, pending.id, "approved", "checked", clock.now)
+      expect(store.ticket(ticket.id)?.state).toBe("done")
+      expect(readFileSync(NodePath.join(c.app, "charge.calls"), "utf8").trim().split("\n")).toHaveLength(1)
+    } finally { await sup.stop() }
+  })
+
+  test("an actual overcharge is booked and held for review, never silently capped", async () => {
+    const c = purchase("overcharge")
+    const clock = { now: Date.now() }
+    const { sup, store } = makeSupervisor(c, new FakeEngine({}), clock)
+    try {
+      await sup.boot()
+      writeFileSync(NodePath.join(c.app, "excess"), "")
+      const ticket = verifiedTicket(c, store, "data.buy", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(ticket.id)?.state).toBe("blocked")
+      expect(store.envelopeUsage(0, clock.now)[0]?.amount_usd).toBe(25)
+      expect(receiptSummary(store)[0]?.issue).toContain("exceeds")
+      expect(store.inboxOpen().some((i) => i.kind === "recovery")).toBe(true)
+    } finally { await sup.stop() }
+  })
+
+  test("SIGKILL after charge and refund leaves one receipt each, with no repeated command", async () => {
+    const c = purchase("crash-purchase")
+    const store = Store.open(c.dir)
+    const ticket = verifiedTicket(c, store, "data.buy", Date.now())
+    const deps = { root: c.dir, config: () => c.config, store, saveConfig: () => {} }
+    const restart = async () => {
+      const supervisor = new Supervisor({ companyRoot: c.dir, config: c.config, store, engines: new Map(), log: () => {} })
+      try { await supervisor.boot() } finally { await supervisor.stop() }
+    }
+    const killAtLookup = async (which: "charge" | "refund", code: string) => {
+      const delay = NodePath.join(c.app, "delay")
+      const marker = NodePath.join(c.app, which + ".lookup")
+      writeFileSync(delay, "")
+      const script = `
+        import { Supervisor } from "../src/supervisor/supervisor.ts"
+        import { rollback } from "../src/supervisor/decisions.ts"
+        import { FakeEngine } from "./fake-engine.ts"
+        import { Store } from "../src/store/store.ts"
+        const root = ${JSON.stringify(c.dir)}
+        const store = Store.open(root)
+        const config = ${JSON.stringify(c.config)}
+        ${code}
+      `
+      const child = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { HOME: base, PATH: process.env["PATH"] }, stdout: "ignore", stderr: "pipe" })
+      try {
+        for (let n = 0; n < 500 && child.exitCode === null && !existsSync(marker); n++) await Bun.sleep(10)
+        if (!existsSync(marker)) throw new Error("no provider lookup: " + (child.exitCode !== null ? await child.stderr.text() : "timeout"))
+      } finally {
+        child.kill("SIGKILL")
+        await child.exited
+        rmSync(delay)
+      }
+    }
+    try {
+      await killAtLookup("charge", "const s = new Supervisor({ companyRoot: root, config, store, engines: new Map([['claude',new FakeEngine({ceo: async () => ({})})]]) }); await s.boot(); await s.tick(); await s.drain()")
+      expect(store.startedActions()).toHaveLength(1)
+      await restart()
+      const log = store.actionsSince(0)[0]!.id
+      expect(store.ticket(ticket.id)?.state).toBe("blocked")
+      expect(receiptSummary(store)[0]).toMatchObject({ provider_id: "payment-42", actual_usd: 12.75 })
+      const recovery = store.inboxOpen().find((i) => i.kind === "recovery")!
+      await decideInbox(deps, recovery.id, "approved", "checked with provider", Date.now())
+      await killAtLookup("refund", `await rollback({ root, store }, ${log}, "refund", Date.now())`)
+      expect(store.actionLog(log)?.rolled_back).toBe(0)
+      await restart()
+      await restart()
+      expect(receiptSummary(store).map((p) => p.provider_id)).toEqual(["payment-42", "refund-42"])
+      expect(store.actionLog(log)?.rolled_back).toBe(1)
+      expect(store.ticket(ticket.id)?.state).toBe("rolled_back")
+      expect(store.envelopeUsage(0, Date.now())[0]?.amount_usd).toBe(0)
+      expect(store.allTickets().filter((t) => t.title.startsWith("Follow up rollback"))).toHaveLength(1)
+      for (const kind of ["charge", "refund"]) {
+        expect(readFileSync(NodePath.join(c.app, kind + ".calls"), "utf8").trim().split("\n")).toHaveLength(1)
+      }
+    } finally { store.close() }
+  }, 30_000)
 })
 
 describe("GitHub merges (D51)", () => {
@@ -281,7 +744,7 @@ describe("candidate releases, canary and promotion (D53)", () => {
     const { sup, store, sent } = makeSupervisor(c, claude, clock, codex)
     await sup.boot()
     const imp = store.createTicket({ department: "improvement", title: "Clearer senior role", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: null, state: "verified", action: "improvement.merge", now: clock.now }).id
-    store.db.run("UPDATE tickets SET branch = ? WHERE id = ?", ["imp/IMP-X", imp])
+    bindImprovement(c.dir, store, imp)
     store.addVerdict({ ticket_id: imp, session_id: "v", at: clock.now, verdict: "approve", overall: 4, confidence: "high", payload: { ticket: imp, verdict: "approve", gates: [] } })
     await cycle(sup, clock, 1)
     expect(store.ticket(imp)?.state).toBe("done")
@@ -333,7 +796,7 @@ describe("candidate releases, canary and promotion (D53)", () => {
     const { sup, store, sent } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock, new FakeEngine({}, 0.1, "codex"))
     await sup.boot()
     const imp = store.createTicket({ department: "improvement", title: "Bad idea", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: null, state: "verified", action: "improvement.merge", now: clock.now }).id
-    store.db.run("UPDATE tickets SET branch = ? WHERE id = ?", ["imp/IMP-X", imp])
+    bindImprovement(c.dir, store, imp)
     store.addVerdict({ ticket_id: imp, session_id: "v", at: clock.now, verdict: "approve", overall: 4, confidence: "high", payload: {} })
     await cycle(sup, clock, 1)
     expect(store.candidate()?.tag).toBe("rc-1")
@@ -349,15 +812,122 @@ describe("candidate releases, canary and promotion (D53)", () => {
     expect(item.urgency).toBe("urgent")
     expect(sent.some((s) => s.startsWith("critical: candidate rc-1 withdrawn"))).toBe(true)
     // the next release number is not reused, and a candidate tag is never mistaken for the release
-    const { latestReleaseTag } = await import("../src/supervisor/org.ts")
     expect(latestReleaseTag(c.dir)).toBe("r0")
     expect(sup.release("manual", clock.now)).toBe("r2")
     await sup.stop()
   })
 })
 
+describe("release identity and recovery (D101)", () => {
+  const role = "org/roles/engineering-senior.md"
+  const edit = (dir: string, marker: string) => {
+    const file = NodePath.join(dir, role)
+    writeFileSync(file, readFileSync(file, "utf8") + `\n${marker}\n`)
+    git(dir, "commit", "-qam", marker)
+  }
+
+  test("promotion tags only the tested candidate even if main advanced during its watch", async () => {
+    const c = company("pinned-candidate")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock)
+    try {
+      edit(c.dir, "tested")
+      git(c.dir, "tag", "-a", "rc-1", "-m", "candidate")
+      store.addRelease("rc-1", clock.now, clock.now + 60_000, "test", "candidate")
+      edit(c.dir, "later")
+      store.setMeta("release_pending", "1")
+      expect(sup.release("promote", clock.now)).toBe("r1")
+      expect(git(c.dir, "rev-parse", "r1^{commit}")).toBe(git(c.dir, "rev-parse", "rc-1^{commit}"))
+      expect(git(c.dir, "show", `r1:${role}`)).not.toContain("later")
+      expect(store.getMeta("release_pending")).toBe("1")
+      expect(latestReleaseTag(c.dir)).toBe("r1")
+    } finally { await sup.stop() }
+  })
+
+  test("a freeze keeps the current release live and a pending replay cannot be promoted manually", async () => {
+    const c = company("frozen-release")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const { sup, store } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock)
+    try {
+      for (const level of ["L3", "L5"] as const) {
+        raise(c.dir, level, "*", "hold", clock.now)
+        expect(sup.release("should be refused", clock.now)).toBeUndefined()
+        expect(latestReleaseTag(c.dir)).toBe("r0")
+        clear(c.dir, level, "*")
+      }
+      git(c.dir, "tag", "-a", "rc-1", "-m", "candidate")
+      store.addRelease("rc-1", clock.now, clock.now + 60_000, "test", "candidate")
+      store.setMeta("replay:rc-1", "pending")
+      expect(sup.release("before replay", clock.now)).toBeUndefined()
+      expect(store.candidate()?.tag).toBe("rc-1")
+    } finally { await sup.stop() }
+  })
+
+  test("L5 takes precedence over rollback, and L4 restores exactly the previous organization without staging unrelated edits", async () => {
+    const c = company("one-shot-rollback")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const { sup } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock)
+    try {
+      const extra = NodePath.join(c.dir, "org/extra.md")
+      writeFileSync(extra, "new file\n")
+      const answer = NodePath.join(c.dir, "evals/canaries/operator.json")
+      mkdirSync(NodePath.dirname(answer), { recursive: true })
+      writeFileSync(answer, "{}")
+      git(c.dir, "add", "org/extra.md", "evals/canaries/operator.json")
+      edit(c.dir, "change to reverse")
+      expect(sup.release("first", clock.now)).toBe("r1")
+      writeFileSync(NodePath.join(c.dir, "private-draft.md"), "unrelated staged work")
+      git(c.dir, "add", "private-draft.md")
+      raise(c.dir, "L4", "*", "roll back", clock.now)
+      raise(c.dir, "L5", "*", "stop", clock.now)
+      await cycle(sup, clock, 1)
+      expect(readControl(c.dir).map((i) => i.level)).toEqual(["L4", "L5"])
+      expect(existsSync(extra)).toBe(true)
+      clear(c.dir, "L5", "*")
+      const file = NodePath.join(c.dir, role)
+      const prior = readFileSync(file, "utf8")
+      writeFileSync(file, prior + "unfinished work\n")
+      await cycle(sup, clock, 1)
+      expect(readControl(c.dir)[0]?.level).toBe("L4")
+      expect(readFileSync(file, "utf8")).toContain("unfinished work")
+      writeFileSync(file, prior)
+      await cycle(sup, clock, 1)
+      expect(readControl(c.dir)).toEqual([])
+      expect(latestReleaseTag(c.dir)).toBe("r2")
+      expect(git(c.dir, "diff", "--name-only", "r0", "r2", "--", "org")).toBe("")
+      expect(existsSync(extra)).toBe(false)
+      expect(existsSync(answer)).toBe(true)
+      expect(git(c.dir, "diff", "--cached", "--name-only")).toBe("private-draft.md")
+    } finally { await sup.stop() }
+  })
+})
+
 describe("replay gate (D54)", () => {
-  test("a judge-side candidate is re-judged against labeled tickets before canary traffic; a gain lets it through, a regression withdraws it", async () => {
+  test("an unavailable replay commit holds the candidate and leaves production running", async () => {
+    const c = company("replay-missing")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const store = new Store(":memory:")
+    const sent: string[] = []
+    git(c.dir, "tag", "-a", "rc-1", "-m", "candidate")
+    store.addRelease("rc-1", clock.now, clock.now + 60_000, "test", "candidate")
+    const t = store.createTicket({ department: "engineering", title: "old", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "app", state: "done", action: "code.merge.app", now: clock.now })
+    store.setMeta("replay:rc-1", "pending")
+    store.setMeta("replay:rc-1:sample", JSON.stringify([{ ticket: t, head: "f".repeat(40), operator: "approve", recorded: "reject" }]))
+    const engine = new FakeEngine({ ceo: async () => ({}) })
+    const sup = new Supervisor({ companyRoot: c.dir, config: c.config, engines: new Map([["claude", engine]]), store, now: () => clock.now, notifier: { send: async (level, text) => void sent.push(`${level}:${text}`), heartbeat: async () => {} } })
+    await sup.boot()
+    try {
+      const work = store.createTicket({ department: "engineering", title: "work", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "app", state: "triaged", action: "code.branch", now: clock.now })
+      await cycle(sup, clock, 2)
+      expect(sent.filter((text) => text.startsWith("critical:") && text.includes("rc-1") && text.includes(t.id))).toHaveLength(1)
+      expect(store.getMeta("replay:rc-1")).toBe("pending")
+      expect(store.replays("rc-1")).toHaveLength(0)
+      expect(sup.release("should not pass", clock.now)).toBeUndefined()
+      expect(engine.runs.some((r) => r.ticketId === work.id)).toBe(true)
+    } finally { await sup.stop() }
+  })
+
+  test("a judge-side candidate is re-judged against labeled tickets before canary traffic, respecting slots and resuming on restart", async () => {
     for (const [name, candidateVerdict, expectWithdrawn] of [["replay-pass", "approve", false], ["replay-fail", "reject", true]] as const) {
       const c = company(name, (raw) => {
         ;(raw["projects"] as Array<Record<string, unknown>>).splice(1)
@@ -380,36 +950,75 @@ describe("replay gate (D54)", () => {
         git(c.app, "checkout", "-q", "main")
       }
       const clock = { now: Date.UTC(2026, 9, 26, 9) }
+      const replayReads: string[] = []
       const codex = new FakeEngine({
-        verification: async ({ spec, call }) => {
+        verification: async ({ spec, call, callRaw }) => {
+          if (spec.sessionId.startsWith("rp-")) replayReads.push(...await callRaw("ticket_get", { id: spec.ticketId }))
           const v = { ticket: spec.ticketId, rubric: "engineering.md#app", verdict: candidateVerdict, scores: {}, overall: candidateVerdict === "approve" ? 4 : 1, confidence: "high", failures: candidateVerdict === "reject" ? [{ criterion: "tests", evidence: "none" }] : [], gates: [], summary: "replayed" }
           if (!spec.sessionId.startsWith("rp-")) await call("verdict_submit", { verdict: v })
           return { report: v }
         },
       }, 0.1, "codex")
-      const { sup, store, sent } = makeSupervisor(c, new FakeEngine(), clock, codex)
+      const primary = new FakeEngine()
+      const made = makeSupervisor(c, primary, clock, codex)
+      const { store, sent } = made
+      let sup = made.sup
       await sup.boot()
       for (const n of [1, 2]) {
         const t = store.createTicket({ department: "engineering", title: `old ${n}`, goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "app", state: "done", action: "code.merge.app", now: clock.now - 86_400_000 })
         store.db.run("UPDATE tickets SET branch = ? WHERE id = ?", [`t/ENG-${n}`, t.id])
+        store.setSubject(t.id, { base_sha: git(c.app, "rev-parse", "main"), commit_sha: git(c.app, "rev-parse", `t/ENG-${n}`), action: t.action, project: t.project, statement: statementHash(t) })
         store.addVerdict({ ticket_id: t.id, session_id: `v${n}`, at: clock.now - 86_400_000, verdict: "reject", overall: 1, confidence: "high", payload: {} })
-        store.addLabel({ ticket_id: t.id, action: "code.merge.app", at: clock.now - 3_600_000, agreement: false, operator_verdict: "approve" })
+      }
+      for (const t of store.allTickets()) {
+        grade(store, c.config, clock.now - 3_600_000, t.id, "approve")
+        // A later retry cannot replace the judgment or the goal the Operator graded.
+        store.db.run("UPDATE tickets SET goal = 'rewritten later' WHERE id = ?", [t.id])
+        store.addVerdict({ ticket_id: t.id, session_id: "later", at: clock.now, verdict: "approve", overall: 4, confidence: "high", payload: {} })
       }
       const imp = store.createTicket({ department: "improvement", title: "Stricter rubric", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: null, state: "verified", action: "improvement.merge", now: clock.now }).id
-      store.db.run("UPDATE tickets SET branch = ? WHERE id = ?", ["imp/IMP-X", imp])
+      bindImprovement(c.dir, store, imp)
       store.addVerdict({ ticket_id: imp, session_id: "v", at: clock.now, verdict: "approve", overall: 4, confidence: "high", payload: {} })
       // a rubric change is a required-adjustable path: T3, so CEO proposes, COO concurs, the Operator approves
       await cycle(sup, clock, 4)
       const t3 = store.inboxOpen().find((i) => i.kind === "t3" && i.ticket_id === imp)!
       expect(t3).toBeDefined()
       store.inboxDecide(t3.id, "approved", "ok", clock.now)
-      await cycle(sup, clock, 2)
+      if (!expectWithdrawn) {
+        raise(c.dir, "L3", "*", "freeze improvement", clock.now)
+        await cycle(sup, clock, 1)
+        expect(store.ticket(imp)?.state).toBe("awaiting_approval")
+        expect(store.candidate()).toBeUndefined()
+        clear(c.dir, "L3", "*")
+        raise(c.dir, "L1", "ceo", "keep the only slot free", clock.now)
+        ;(c.config.runtime as { max_concurrent_sessions: number }).max_concurrent_sessions = 1
+        await cycle(sup, clock, 1)
+        expect(store.replays("rc-1")).toHaveLength(1)
+        expect(store.getMeta("replay:rc-1")).toBe("pending")
+        await sup.stop()
+        sup = new Supervisor({ companyRoot: c.dir, config: c.config, engines: new Map([["claude", primary], ["codex", codex]]), store, now: () => clock.now, notifier: made.sup.notifier })
+        await sup.boot()
+        raise(c.dir, "L3", "*", "freeze replays", clock.now)
+        await cycle(sup, clock, 1)
+        expect(store.replays("rc-1")).toHaveLength(1)
+        clear(c.dir, "L3", "*")
+        await cycle(sup, clock, 1)
+        expect(new Set(store.replays("rc-1").map((r) => r.ticket_id)).size).toBe(2)
+        clear(c.dir, "L1", "ceo")
+      } else await cycle(sup, clock, 2)
       expect(store.ticket(imp)?.state).toBe("done")
       expect(sent.some((s) => s.includes("replay gate running"))).toBe(true)
       const replays = codex.runs.filter((r) => r.sessionId.startsWith("rp-"))
       expect(replays.length).toBe(2)
+      expect(replayReads).toHaveLength(2)
+      expect(replayReads.every((text) => text.includes("unknown tool"))).toBe(true)
       expect(replays[0]!.prompt).toContain("REPLAY-RUBRIC") // the candidate's rubric, not r0's
-      for (const r of replays) expect(store.session(r.sessionId)?.department).toBe("improvement") // charged to Improvement
+      for (const r of replays) {
+        expect(r.steer).toBeUndefined()
+        expect(r.prompt).not.toContain("rewritten later")
+        expect(store.session(r.sessionId)?.department).toBe("improvement")
+        expect(store.db.query("SELECT department, project FROM ledger WHERE session_id = ?").get(r.sessionId)).toEqual({ department: "improvement", project: null })
+      }
       expect(store.replays("rc-1").map((r) => r.candidate_verdict)).toEqual([candidateVerdict, candidateVerdict])
       // frozen tickets were never touched
       expect(store.allTickets().filter((t) => t.title.startsWith("old")).every((t) => t.state === "done")).toBe(true)
@@ -435,17 +1044,50 @@ describe("replay gate (D54)", () => {
       }
       await sup.stop()
     }
-  })
+  }, 15_000)
 })
 
 describe("evidence-backed execution", () => {
-  test("rollback-tested is the kernel's evidence (a declared undo), never Verification's; without an undo the gate is missing", async () => {
+  test("a declared undo alone never passes rollback-tested, including after approval", async () => {
+    const c = company("declared-only", (raw) => {
+      rehearsal(raw)
+      ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.staging", department: "engineering", tier: "T1", evaluator: "engineering.md#app", gates: ["verification-approved", "rollback-tested"], graduation: "auto" })
+      raw["executors"] = { "deploy.staging": { command: ["touch", "{ticket}"], cwd: "project", undo: ["rm", "{ticket}"] } }
+    })
+    const clock = { now: Date.UTC(2026, 9, 30) }
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: seniorScript("deploy.staging") })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    try {
+      await sup.boot()
+      const fresh = verifiedTicket(c, store, "deploy.staging", clock.now)
+      const approved = verifiedTicket(c, store, "deploy.staging", clock.now)
+      store.transition(approved.id, "awaiting_approval", "kernel", "T3", clock.now, { approval_stage: "inbox" })
+      store.setMeta(`approval:${approved.id}`, approvalKey(c.config, approved, store.subject(approved.id)?.executor_version))
+      store.inboxDecide(store.inboxAdd("t3", approved.id, {}, clock.now), "approved", "yes", clock.now)
+      await cycle(sup, clock, 3)
+      for (const t of [fresh, approved]) {
+        expect(store.events(t.id).some((e) => e.note?.includes("not evidenced by Verification: rollback-tested"))).toBe(true)
+        expect(existsSync(NodePath.join(c.app, t.id))).toBe(false)
+      }
+      expect(store.actionsSince(0)).toHaveLength(0)
+      const prompt = engine.runs.find((r) => r.role.kind === "verification")?.prompt
+      expect(prompt).toContain("Run the required gates (rollback-tested)")
+      expect(prompt).toContain("isolated local fixture")
+    } finally { await sup.stop() }
+  })
+
+  test("rollback-tested requires an undo for a declared executor even when Verification reports evidence", async () => {
     const c = company("rollback-evidence", (raw) => {
+      rehearsal(raw)
       ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.staging", department: "engineering", tier: "T1", evaluator: "engineering.md#app", gates: ["verification-approved", "rollback-tested"], graduation: "auto" })
       raw["executors"] = { "deploy.staging": { command: ["touch", "applied"], cwd: "project" } } // no undo: nothing can evidence the gate
     })
     const clock = { now: Date.UTC(2026, 9, 30) }
-    const engine = new FakeEngine({ ceo: async () => ({}), senior: seniorScript("deploy.staging") })
+    const engine = new FakeEngine({ ceo: async () => ({}), senior: seniorScript("deploy.staging"), verification: async ({ spec, call }) => {
+      const verdict = { ticket: spec.ticketId, rubric: "engineering.md#app", verdict: "approve", scores: { correctness: 4 }, overall: 4, confidence: "high", failures: [], gates: [{ gate: "rollback-tested", passed: true, evidence: "fixture restored" }], summary: "verified" }
+      await call("verdict_submit", { verdict })
+      return { report: verdict }
+    } })
     const { sup, store } = makeSupervisor(c, engine, clock)
     try {
       await sup.boot()
@@ -456,6 +1098,81 @@ describe("evidence-backed execution", () => {
       expect(store.ticket(t.id)?.state).not.toBe("done")
     } finally { await sup.stop() }
   })
+
+  test("postcheck recovery belongs to its named action across the CLI and dashboard", async () => {
+    const c = company("postcheck-inbox")
+    const store = Store.open(c.dir)
+    const now = Date.now()
+    const { act, snapshot } = await import("../src/dashboard/api.ts")
+    const ctx = { root: c.dir, config: () => c.config, store, now: () => now, saveConfig: () => {} }
+    const action = "deploy.staging"
+    const mk = () => store.createTicket({ department: "engineering", title: "Deploy", goal: "healthy", why: "incident", done_criteria: ["healthy"], opened_by: "operator", project: "app", state: "blocked", action, now }).id
+    const record = (ticket_id: string, name: string) => store.logAction({ at: now, actor: "kernel", ticket_id, action, effective_tier: "T1", forced_by: [], inputs: {}, outputs: {}, undo: { kind: "executor-undo", action, argv: ["sh", "undo.sh", name], version: commandVersion(["sh", "undo.sh", name], c.app, process.env), cwd: c.app, env: [] } })
+    const recover = (id: string, log: number) => store.inboxAdd("recovery", id, { title: "Inspect", action, action_log: log }, now, "urgent")
+    const cli = (word: string, item: number) => [process.execPath, NodePath.resolve(import.meta.dir, "../src/cli.ts"), "inbox", word, String(item)]
+    const interactive = async (word: string, item: number) => {
+      const p = Bun.spawn({ cmd: cli(word, item), cwd: c.dir, env: { PATH: process.env["PATH"], HOME: base }, terminal: { data: () => {} } })
+      try { return await p.exited } finally { p.terminal?.close() }
+    }
+    try {
+      const id = mk()
+      writeFileSync(NodePath.join(c.app, "undo.sh"), `test -f enabled || exit 1
+echo "$HOLDCO_IDEMPOTENCY_KEY" > undo-started
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if test -f continue; then echo "$1" >> rolled-back; exit 0; fi
+  sleep 0.2
+done
+exit 1
+`)
+      const log = record(id, "right")
+      const inbox = recover(id, log)
+      record(id, "wrong") // a later row must never become the target
+      const view = snapshot(ctx)
+      expect(view.inbox.find((i) => i.id === inbox)).toMatchObject({ expires_at: null, undo_on_reject: true })
+      expect(view.actions.find((a) => a.id === log)?.undoable).toBe(false)
+      await expect(act(ctx, { kind: "unblock", id, note: "retry" })).rejects.toThrow(HeldForRecovery)
+      await expect(act(ctx, { kind: "decline", id })).rejects.toThrow(HeldForRecovery)
+      await expect(act(ctx, { kind: "rollback", id: log })).rejects.toThrow("decide recovery")
+      const unattended = spawnSync(process.execPath, cli("reject", inbox).slice(1), { cwd: c.dir, env: { HOME: base, PATH: process.env["PATH"] }, encoding: "utf8" })
+      expect(unattended.stderr).toContain("interactive terminal")
+      // Failed undo: the same decision stays available. No stray ticket or demotion is recorded.
+      expect(await interactive("reject", inbox)).toBe(1)
+      expect(store.ticket(id)?.state).toBe("blocked")
+      expect(store.inboxItem(inbox)?.status).toBe("open")
+      expect(store.demotions(action)).toBe(0)
+      // Hold the CLI in the external command while another connection writes unrelated state.
+      const started = NodePath.join(c.app, "undo-started")
+      const proceed = NodePath.join(c.app, "continue")
+      writeFileSync(NodePath.join(c.app, "enabled"), "")
+      const running = interactive("reject", inbox)
+      try {
+        for (let i = 0; i < 200 && !existsSync(started); i++) await Bun.sleep(25)
+        expect(readFileSync(started, "utf8").trim()).toBe(`undo:${log}`)
+        store.db.exec("PRAGMA busy_timeout=100")
+        store.setMeta("unrelated", "still responsive")
+        expect(store.inboxItem(inbox)?.status).toBe("open")
+        await expect(act(ctx, { kind: "inbox", id: inbox, decision: "approved" })).rejects.toThrow("rollback is already running")
+        await expect(act(ctx, { kind: "inbox", id: inbox, decision: "rejected" })).rejects.toThrow("rollback is already running")
+      } finally {
+        writeFileSync(proceed, "")
+        await running
+      }
+      expect(await running).toBe(0)
+      expect(store.ticket(id)?.state).toBe("rolled_back")
+      expect(store.inboxItem(inbox)?.status).toBe("rejected")
+      expect(store.actionLog(log)?.rolled_back).toBe(1)
+      expect(store.demotions(action)).toBe(1)
+      expect(store.allTickets().filter((t) => t.title.startsWith("Follow up rollback"))).toHaveLength(1)
+      await expect(act(ctx, { kind: "inbox", id: inbox, decision: "rejected" })).rejects.toThrow("not open")
+      const ok = mk()
+      expect(await interactive("approve", recover(ok, record(ok, "unneeded")))).toBe(0)
+      expect(store.ticket(ok)?.state).toBe("done")
+      const bad = recover(mk(), log)
+      await expect(act(ctx, { kind: "inbox", id: bad, decision: "rejected" })).rejects.toThrow("no matching action")
+      expect(store.inboxItem(bad)?.status).toBe("open")
+      expect(readFileSync(NodePath.join(c.app, "rolled-back"), "utf8")).toBe("right\n")
+    } finally { store.close() }
+  }, 30_000)
 
   test("failed postcheck preserves undo, alerts, and prevents CEO retry of an applied action", async () => {
     const c = company("postcheck-failure", (raw) => {
@@ -507,10 +1224,13 @@ describe("evidence-backed execution", () => {
 describe("crash-safe executors (D85)", () => {
   const deployCompany = (name: string, script: string, timeout = "1m") => {
     const c = company(name, (raw) => {
+      rehearsal(raw)
       ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.staging", department: "engineering", tier: "T1", evaluator: "engineering.md#app", gates: ["verification-approved", "rollback-tested"], graduation: "auto" })
       raw["executors"] = { "deploy.staging": { command: ["sh", "./deploy.sh"], cwd: "project", undo: ["sh", "./undo.sh"], timeout } }
     })
     writeFileSync(NodePath.join(c.app, "deploy.sh"), script)
+    writeFileSync(NodePath.join(c.app, "undo.sh"), "exit 0\n")
+    writeFileSync(NodePath.join(c.app, "probe.sh"), "test -f applied.txt && echo present\n")
     git(c.app, "add", "-A")
     git(c.app, "commit", "-qm", "deploy script")
     return c
@@ -685,18 +1405,28 @@ describe("canary noise floor (D86)", () => {
     const { sup, store, sent } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock, new FakeEngine({}, 0.1, "codex"))
     await sup.boot()
     const imp = store.createTicket({ department: "improvement", title: "Role change", goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: null, state: "verified", action: "improvement.merge", now: clock.now }).id
-    store.db.run("UPDATE tickets SET branch = ? WHERE id = ?", ["imp/IMP-X", imp])
+    bindImprovement(c.dir, store, imp)
     store.addVerdict({ ticket_id: imp, session_id: "v", at: clock.now, verdict: "approve", overall: 4, confidence: "high", payload: {} })
     await cycle(sup, clock, 1)
     expect(store.candidate()?.tag).toBe("rc-1")
     /** `n` finished production sessions on `release`, each with a verdict. */
-    const work = (release: string, n: number, verdict: "approve" | "reject") => {
+    const work = (release: string, n: number, verdict: "approve" | "reject" | "cannot-score") => {
       for (let i = 0; i < n; i++) {
-        const t = store.createTicket({ department: "engineering", title: `w ${release} ${i}`, goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "app", state: "done", action: "code.merge.app", now: clock.now })
+        const t = store.createTicket({ department: "engineering", title: `w ${release} ${i}`, goal: "g", why: "w", done_criteria: ["d"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now: clock.now })
         const sid = `s-${release}-${t.id}`
-        store.startSession({ id: sid, ticket_id: t.id, parent_session: null, role: "engineering-senior", kind: "department", department: "engineering", engine: "claude", model: "m", worktree: null, started_at: clock.now, boot_id: "b", release })
-        store.endSession(sid, { ended_at: clock.now + 1, status: "ok", turns: 1, cost_usd: 0, cost_source: "sdk", report: null })
+        const start = { ticket_id: t.id, parent_session: null, worktree: null, started_at: clock.now, boot_id: "b", model: "m" }
+        const end = { ended_at: clock.now + 1, status: "success", turns: 1, cost_usd: 0, cost_source: "sdk", report: null }
+        store.acquireLease(t.id, "triaged", sid, 1000, clock.now)
+        store.startSession({ ...start, id: sid, role: "engineering-senior", kind: "senior", department: "engineering", engine: "claude", release })
+        store.endSession(sid, end)
+        store.transition(t.id, "ready_for_verification", "engineering-senior", "ready", clock.now + 1)
+        store.releaseLease(t.id, sid)
+        // The independent judge always runs on r0, including when evaluating rc-1.
+        store.startSession({ ...start, id: `v-${sid}`, started_at: clock.now + 1, role: "verification-senior", kind: "verification", department: "verification", engine: "codex", release: "r0" })
+        store.endSession(`v-${sid}`, end)
         store.addVerdict({ ticket_id: t.id, session_id: `v-${sid}`, at: clock.now + 1, verdict, overall: verdict === "approve" ? 4 : 1, confidence: "high", payload: {} })
+        store.transition(t.id, verdict === "approve" ? "verified" : verdict === "reject" ? "rejected" : "blocked", "verification-senior", verdict, clock.now + 1)
+        store.transition(t.id, verdict === "approve" ? "done" : "declined", "kernel", "finished", clock.now + 1)
       }
     }
     return { c, clock, sup, store, sent, work }
@@ -882,6 +1612,28 @@ describe("canary noise floor (D86)", () => {
     await sup.stop()
   })
 
+  test("an incumbent judge cannot make a regressing candidate its own baseline", async () => {
+    const { clock, sup, store, work } = await canary("floor-judges", { canary_traffic: 1 })
+    try {
+      work("rc-1", 3, "reject")
+      clock.now = store.candidate()!.watch_until
+      await cycle(sup, clock, 1)
+      expect(store.latestRelease()).toBeUndefined()
+      expect(store.db.query("SELECT status FROM releases WHERE tag='rc-1'").get()).toEqual({ status: "withdrawn" })
+    } finally { await sup.stop() }
+  })
+
+  test("a cannot-score verdict provides no evidence for promoting a candidate", async () => {
+    const { clock, sup, store, work } = await canary("floor-unknown")
+    try {
+      work("rc-1", 3, "cannot-score")
+      clock.now = store.candidate()!.watch_until
+      await cycle(sup, clock, 1)
+      expect(store.candidate()?.watch_until).toBeGreaterThan(clock.now)
+      expect(store.latestRelease()).toBeUndefined()
+    } finally { await sup.stop() }
+  })
+
   test("the floor is configurable per company", async () => {
     const raw = Bun.YAML.parse(readFileSync(NodePath.join(company("floor-config").dir, "company.yaml"), "utf8")) as Record<string, unknown>
     ;(raw["policy"] as Record<string, Record<string, unknown>>)["release"] = { day: "sat", at: "12:00", min_gain: 0.02, max_regression: 0.01, watch: "3d", canary_traffic: 0.2, min_sessions: 20, min_verdicts: 10 }
@@ -931,10 +1683,13 @@ describe("review follow-ups (D85/D86)", () => {
 
   const execCompany = (name: string, script: string, opts: { timeout?: string; postcheck?: Array<string> } = {}) => {
     const c = company(name, (raw) => {
+      rehearsal(raw)
       ;(raw["actions"] as Array<Record<string, unknown>>).push({ id: "deploy.staging", department: "engineering", tier: "T1", evaluator: "engineering.md#app", gates: ["verification-approved", "rollback-tested"], graduation: "auto" })
       raw["executors"] = { "deploy.staging": { command: ["sh", "./deploy.sh"], cwd: "project", undo: ["sh", "./undo.sh"], timeout: opts.timeout ?? "1m", ...(opts.postcheck ? { postcheck: opts.postcheck } : {}) } }
     })
     writeFileSync(NodePath.join(c.app, "deploy.sh"), script)
+    writeFileSync(NodePath.join(c.app, "undo.sh"), "exit 0\n")
+    writeFileSync(NodePath.join(c.app, "probe.sh"), "test -f applied.txt && echo present\n")
     git(c.app, "add", "-A")
     git(c.app, "commit", "-qm", "deploy script")
     return c
@@ -950,7 +1705,6 @@ describe("review follow-ups (D85/D86)", () => {
     mkdirSync(dir)
     writeFileSync(NodePath.join(dir, "d.sh"), '#!/bin/sh\necho "$HOLDCO_IDEMPOTENCY_KEY $HOLDCO_ATTEMPT" >> seen.txt\n[ "$HOLDCO_ATTEMPT" = 1 ] && exit 3\nexit 0\n')
     const store = new Store(":memory:")
-    const seen: Array<string> = []
     for (let i = 0; i < 2; i++) {
       const begun = store.beginAction({ at: i, actor: "kernel", ticket_id: "ENG-9", action: "deploy.staging", effective_tier: "T1", forced_by: [], inputs: {} })
       if (!("id" in begun)) throw new Error("claim refused")
@@ -962,7 +1716,7 @@ describe("review follow-ups (D85/D86)", () => {
   })
 
   test("an unknown outcome keeps what the command printed, and a declared postcheck is run once and attached to the recovery item", async () => {
-    const c = execCompany("unknown-evidence", "#!/bin/sh\necho applied > applied.txt\necho partial-output\necho half-error >&2\nexec sleep 30\n", { timeout: "1s", postcheck: ["sh", "-c", "test -f applied.txt && echo present"] })
+    const c = execCompany("unknown-evidence", "#!/bin/sh\necho applied > applied.txt\necho partial-output\necho half-error >&2\nexec sleep 30\n", { timeout: "1s", postcheck: ["sh", "./probe.sh"] })
     const clock = { now: Date.UTC(2026, 9, 26, 9) }
     const { sup, store } = makeSupervisor(c, engine(), clock)
     await sup.boot()
@@ -1075,6 +1829,7 @@ describe("review follow-ups (D85/D86)", () => {
     mkdirSync(dir)
     writeFileSync(NodePath.join(dir, "d.sh"), "#!/bin/sh\necho '{\"previous\":\"v1\"}'\n")
     const ac = new AbortController()
+    writeFileSync(NodePath.join(dir, "undo.sh"), "exit 0\n")
     const run = runExecutor({ executor: { command: ["sh", "./d.sh"], postcheck: ["sh", "-c", "sleep 20"], undo: ["sh", "./undo.sh"] }, action: "deploy.staging", cwd: dir, placeholders: { ticket: "ENG-9" }, env: { PATH: process.env["PATH"] }, signal: ac.signal })
     setTimeout(() => ac.abort(), 500)
     const r = await run
@@ -1090,7 +1845,7 @@ describe("review follow-ups (D85/D86)", () => {
   })
 
   test("a postcheck that never returned a verdict is reported as inconclusive, not as missing effect", async () => {
-    const c = execCompany("unknown-inconclusive", "#!/bin/sh\necho started\nexec sleep 30\n", { timeout: "1s", postcheck: ["definitely-not-a-binary-d85"] })
+    const c = execCompany("unknown-inconclusive", "#!/bin/sh\necho started\nexec sleep 30\n", { timeout: "1s", postcheck: ["sleep", "20"] })
     const clock = { now: Date.UTC(2026, 9, 26, 9) }
     const { sup, store } = makeSupervisor(c, engine(), clock)
     await sup.boot()

@@ -1,6 +1,6 @@
 /**
  * The organization as sessions see it: role files, charters and instructions read from the
- * company repository **at the latest release tag** (D23), never from the working tree.
+ * company repository at its release tag (D23). The Operator strategy follows committed HEAD.
  */
 import { spawnSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
@@ -15,12 +15,33 @@ export class OrgError extends Error {}
 
 const git = (cwd: string, args: ReadonlyArray<string>) => spawnSync("git", [...args], { cwd, encoding: "utf8" })
 
+/** Multiple releases can share the same Git timestamp. The version number determines their order. */
+export const releaseTags = (root: string): Array<string> => {
+  const r = git(root, ["tag", "--list", "r*", "--sort=-version:refname"])
+  if (r.status !== 0) throw new OrgError(`cannot read release tags: ${r.stderr}`)
+  return r.stdout.split("\n").filter((s) => /^r\d+$/.test(s))
+}
+
 export const latestReleaseTag = (companyRoot: string): string => {
-  // releases are r<n>; candidates (rc-<n>) are never the organization sessions run on by default
-  const r = git(companyRoot, ["tag", "--list", "r*", "--sort=-creatordate"])
-  const tag = r.stdout.split("\n").map((s) => s.trim()).find((s) => /^r\d+$/.test(s))
-  if (r.status !== 0 || tag === undefined) throw new OrgError("no release tag (r0 or later); run `holdco release`")
+  const tag = releaseTags(companyRoot)[0]
+  if (!tag) throw new OrgError("no release tag (r0 or later); run `holdco release`")
   return tag
+}
+
+/** Rollback and withdrawal restore the exact tracked tree, including deletions. Keep unrelated staged work out of the commit. */
+export const restoreOrganization = (root: string, tag: string, message: string) => {
+  const run = (...args: string[]) => {
+    const r = git(root, ["--literal-pathspecs", ...args])
+    if (r.status !== 0) throw new OrgError(`git ${args[0]}: ${r.stderr || r.error?.message || r.status}`)
+    return r.stdout
+  }
+  const scopes = ["org", "protocols", "improvement", "evals/rubrics"]
+  const paths = run("diff", "--name-only", "--no-renames", "-z", tag, "HEAD", "--", ...scopes).split("\0").filter(Boolean)
+  if (!paths.length) return
+  const dirty = run("status", "--porcelain", "--untracked-files=all", "--ignored", "--", ...paths)
+  if (dirty) throw new OrgError(`uncommitted work would be overwritten: ${dirty.trim()}`)
+  run("restore", `--source=${tag}`, "--staged", "--worktree", "--", ...paths)
+  run("commit", "--only", "-qm", message, "--", ...paths)
 }
 
 /** A document's Korean half: from its `## 한국어` heading (and the rule above it) to the end. */
@@ -51,6 +72,13 @@ export const forSession = (path: string, text: string): string => {
   return text.replace(KOREAN, "\n")
 }
 
+/** An Operator strategy edit is effective on commit, independently of an organization release. */
+export const committedStrategy = (root: string): string => {
+  if (!existsSync(NodePath.join(root, ".git"))) return ""
+  const r = git(root, ["show", "HEAD:governance/strategy.md"])
+  return r.status === 0 ? forSession("governance/strategy.md", r.stdout) : ""
+}
+
 export class Org {
   private readonly cache = new Map<string, string | undefined>()
   constructor(readonly companyRoot: string, readonly tag: string) {}
@@ -77,8 +105,9 @@ export class Org {
     return r.status === 0 ? r.stdout.split("\n").filter((s) => s.length > 0) : []
   }
 
-  roles(): Array<RoleDefinition> {
-    return this.listDir("org/roles")
+  private roleList?: ReadonlyArray<RoleDefinition>
+  roles(): ReadonlyArray<RoleDefinition> {
+    return this.roleList ??= this.listDir("org/roles")
       .filter((f) => f.endsWith(".md"))
       .map((f) => parseRole(this.must(`org/roles/${f}`), `org/roles/${f}@${this.tag}`))
   }
@@ -96,18 +125,22 @@ export class Org {
     return this.file(`org/departments/${department}.md`) ?? ""
   }
   /** Company instructions + what a role must read, assembled as text. */
-  instructions(role: RoleDefinition, extra: ReadonlyArray<[string, string]> = []): string {
+  instructions(role: RoleDefinition, extra: ReadonlyArray<[string, string]> = [], study = false): string {
     const parts: Array<[string, string]> = [
       ["where you are", `Company repository (read-only for you, release ${this.tag}): ${this.companyRoot}\nEvery file named below lives there; cite paths relative to it. Your working directory is your own worktree.`],
       ["AGENTS.md", forSession("AGENTS.md", this.must("AGENTS.md"))],
       ["CONSTITUTION.md", forSession("CONSTITUTION.md", this.must("CONSTITUTION.md"))],
       ["governance/policy.md", this.doc("governance/policy.md")],
     ]
+    if (study) {
+      parts.push(["analysis task", role.prompt])
+      return this.render(parts)
+    }
     const charter = this.doc(role.kind === "ceo" ? "org/ceo.md" : role.kind === "coo" ? "org/coo.md" : `org/departments/${role.department}.md`)
     if (charter) parts.push([`charter (${role.department})`, charter])
     if (role.kind === "ceo" || role.kind === "coo") {
       parts.push(["governance/approvals.md", this.doc("governance/approvals.md")])
-      parts.push(["governance/strategy.md", this.doc("governance/strategy.md")])
+      parts.push(["governance/strategy.md", committedStrategy(this.companyRoot)])
     }
     if (role.kind === "verification") parts.push(["evals/README.md", this.doc("evals/README.md")])
     if (role.kind === "senior" || role.kind === "improvement") {
@@ -119,6 +152,9 @@ export class Org {
     }
     if (role.kind === "junior_worker" || role.kind === "junior_reader") parts.push(["protocols/return.schema.md", this.doc("protocols/return.schema.md")])
     parts.push([`role: ${role.role}`, role.prompt], ...extra)
+    return this.render(parts)
+  }
+  private render(parts: Array<[string, string]>) {
     return parts.filter(([, body]) => body.trim().length > 0).map(([name, body]) => `<!-- ${name} -->\n${body.trim()}`).join("\n\n")
   }
   rubric(ref: string): string {

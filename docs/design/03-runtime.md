@@ -43,18 +43,20 @@ Each box is an Effect service (a `Context` tag with a live `Layer` and a test `L
 2. **Preflight.** Hook binary; sandbox dependencies (`bwrap` on Linux); model API key; alert channel (cached daily); release tag `r0` or later exists; `provider_cap_set: false` → warning.
 3. **Store.** Open `.holdco/state.db` (WAL), migrate.
 4. **Recover.** Leases held by a previous boot expire immediately: tickets go back to the queue with `attempts + 1` (or to `blocked` past `max_attempts`, §6). Sessions without an end record are marked `crashed`. Stale worktrees of closed tickets are pruned. An executor `action_log` row still `started` becomes an unknown outcome: its ticket is blocked and the Operator gets an urgent recovery item; it is never re-run (D85). The row keeps the captured output tails and an optional `postcheck` result. The idempotency key is stable per (ticket, action); the run number is `HOLDCO_ATTEMPT`. On a clean stop the supervisor waits up to `runtime.executor_stop_grace` (default 30s) for running executors before killing their process groups and marking them unknown.
-5. **Interrupts.** L5 active → halted mode (heartbeat and inbox only). A pending L4 is executed (§10).
+5. **Interrupts.** Check L5 first. Missing or unreadable control state also halts work. Run a pending L4 only after the halt clears (§10).
 6. **Jobs.** Fork all jobs in the program scope. Notify "supervisor started" with boot id, kernel version, release tag.
 
 On SIGTERM: stop dispatch, interrupt running sessions, release their leases *without* an attempt penalty, flush, exit.
 
 ### 3. The session gate
 
-Every job that starts a session (dispatch, ceo-cycle, COO review, digest narrative, improvement) goes through one gate:
+Manual and scheduled jobs, helpers, check commands and replays all use the same admission rules.
 
-1. the role and its department are not under an interrupt;
-2. the role's budget share has room for a minimum session (`executive`, `verification`, `improvement` have shares like any department);
-3. a slot is free. Slots go first to **Verification**, then **executive**, then producing work, so finished work is judged and approved before new work starts.
+1. Check the control file against the actual role, department and ticket owner. A freeze also applies to work charged to Improvement.
+2. Check project pauses, engine availability and plan limits. Metered shares include reservations held by other sessions.
+3. Reserve a slot. Verification runs first, followed by executive work and production. A check holds its slot and lease until it passes the work to the judge or ends. The judge must still pass admission after the check.
+
+A lease belongs to one session. The kernel checks the lease and the ticket state on handoff and ignores reports that arrive after cancellation.
 
 ### 4. The ticket pipeline (D25)
 
@@ -131,7 +133,7 @@ Sessions are engine-neutral (D35). The kernel builds one `SessionSpec` and hands
 | Locks | `managedSettings` deny rules + `sandbox.filesystem` | `sandbox_mode` from capabilities + a permission profile (`denyWrite` → read, `denyRead` → none) |
 | Company tools | `mcpServers.company` (HTTP, bearer token) | `[mcp_servers.company]` with the token in an env var |
 | Native subagents | `Agent` / `Task` always disallowed | not exposed |
-| Budget | `maxBudgetUsd` inside the engine | kernel meters tokens × price at every usage report and aborts at the cap |
+| Budget | `maxBudgetUsd` inside the engine | reserve the requested budget and record usage after the turn. A turn may exceed the reservation. |
 | Structured output | `outputFormat: json_schema` | `outputSchema` on the turn |
 | Abort | `abortController` registered in `Running` | `signal` on the turn, registered in `Running` |
 
@@ -221,7 +223,7 @@ Juniors get no company tools: their token carries an empty tool list, and the gu
 | L1 | abort that agent's sessions; flag their tickets `interrupt:L1` (kept: branch, worktree, attempts) |
 | L2 | same for the whole department |
 | L3 | abort Improvement sessions; disable release and improvement jobs; graduation proposals frozen |
-| L4 | **one-shot**: abort all; restore org files from the previous release tag and commit; clear the L4 entry (logged); resume. `init` creates tag `r0`, so there is always a tag to return to |
+| L4 | Abort sessions, restore organization files and rubrics from the previous release, commit only those paths and tag the result. Keep L4 active if recovery fails or would overwrite local changes. |
 | L5 | abort all; suspend executors and envelopes; dispatch off; critical alert |
 
 `holdco resume <level> <target>` clears a flag; flagged tickets return to their previous state with no attempt penalty.
@@ -230,8 +232,8 @@ Juniors get no company tools: their token carries an empty tool list, and the gu
 
 | Tripwire | Detector | Raises |
 |---|---|---|
-| Department spend > `dept_spend_spike_x` × its 7-day hourly average | tripwires job, ledger | L2 on the department |
-| Monthly share or an envelope reaches 100% | ledger, `action_request` | L2 on the spending department |
+| One hour of department usage above both `dept_spend_spike_x` × hourly average (up to 7 days) and `session_max_usd` after 24 h of history | tripwires job, ledger | Metered model budget raises L2. Advisory mode warns at most once an hour per department. |
+| A metered share is exhausted or an envelope specifies `pause_department` and is exceeded | ledger and action reservations | L2 on the spending department |
 | Same tool error > `loop_threshold` times | per-session counter over the event stream (`SessionEvent`) | L1 on the agent |
 | Write attempt to a locked path | the guard returns `Blocked(locked)` (in-process, or logged by the binary hook and seen as a `blocked` event) | L1 on the agent + alert |
 | COO approves a canary | `proposal_review` handler | L3 + alert |
@@ -250,10 +252,11 @@ The binary hook used by unsupervised sessions blocks and logs, but cannot raise 
 | reaper | every tick | §7 |
 | tripwires | every tick | §10 |
 | challenge-window | every tick | finalize T2 actions past `windows.t2_internal` / `t2_external` |
-| ceo-cycle | every `executive.ceo_cycle`, and within an hour whenever the backlog is empty and nothing runs | one CEO session: triage `new`, write proposals for `needs_proposal`, handle `blocked`, allocate, and open the next tickets from the strategy so the company never idles on a finished ticket (2–3 open per department). Skipped without a CEO |
+| ceo-cycle | regular `executive.ceo_cycle` and debounced changes to work, strategy, measurements or decisions | One CEO session for triage, proposals, blocked work and allocation. A valid plan suppresses idle retries. |
+| swarm | after verification and ordinary production, at most once per kind per rolling day | One durable investigation, two independent readers and a reviewer with the option to abstain. See [D116 and D117](README.md). |
 | inbox-batch | daily at `inbox.batch_at` (company time zone) | summarize open routine items; urgent items alerted at once when filed (D52); items past `timeout` reject every tick |
 | digest | weekly at `policy.digest` | the kernel renders every deterministic section from the database (goals data, anomalies, sample list, org changes, executive health, pending T3, unresolved assumptions); the CEO adds narrative if present. A failed CEO session never skips the digest (Constitution 6.3) |
-| improvement-cycle | weekly, Monday | Improvement session to diagnose and open tickets; dormant until enough labeled replay tickets (D20) |
+| improvement-cycle | with recent completions after one week, or two days for ten completions | Diagnose broader operational signals. Repeated producer failures enter the independent review path when eligible. |
 | candidate | on an Improvement merge (or daily when one is pending) | tag `rc-<n>`; replay gate when judge-side files changed (D54); then `canary_traffic` of production sessions run on it (D53) |
 | candidate-watch | every tick while a candidate exists | demotion → withdraw; after `release.watch`, promote to `r<n>` or withdraw on regression |
 | release-watch | every tick for `release.watch` after a release | attributable demotion or tripwire → L4 (which also withdraws any candidate) |
@@ -262,7 +265,9 @@ The binary hook used by unsupervised sessions blocks and logs, but cannot raise 
 
 ### 12. Budget
 
-Before (gate, §3; the cap is reserved from the share), during (Claude: `maxBudgetUsd` in the engine; Codex: the kernel meters tokens × price at every usage report and aborts at the cap), after (outcome cost → ledger, estimate), outside (provider cap; doctor warns while `provider_cap_set: false`). Envelopes are checked by `action_request`. The month boundary follows `company.timezone`. The ledger is reconciled against provider billing (Operations rubric: within 5%).
+Metered model sessions, questions and translations share the monthly company and department balance (D110). Check both after subtracting in-flight caps. Charge questions and translations to the executive share. Questions request up to USD 5. Translations request up to USD 0.50 per call and USD 1 per rolling 24 hours. Each request also respects `session_max_usd`. The kernel books all reported usage, including overruns. Claude receives `maxBudgetUsd`. Codex reports usage after a turn. Set any hard spending limit at the provider.
+
+External actions have their own envelopes (D105). Count all actions sharing an envelope. Daily and weekly limits use trailing 24-hour and 7-day windows. Monthly limits start at midnight on the first in `company.timezone`. The next attempt may reach the limit exactly. Each USD attempt reserves `max_cost_usd` before the command starts. Keep the reservation until a matching receipt arrives, even across a month boundary. Book the actual charge. Restore funds only against verified full refund evidence (D108). A manual request reserves funds until declined or recorded as performed. Unknown charges and either `policy.t3` threshold exceeded require T3. An envelope overage below those thresholds needs at least T2. A change in price invalidates an outstanding approval.
 
 ### 13. Alerts and the dead man's switch
 
@@ -272,7 +277,11 @@ Before (gate, §3; the cap is reserved from the share), during (Claude: `maxBudg
 | warning | share at 80%, ticket blocked, COO timeout, doctor warning | hourly roll-up |
 | info | inbox batch, digest, release notes | on schedule |
 
-The supervisor pings `heartbeat_url_env` every tick; an external cron-monitoring service alerts when pings stop. It is the one alert that works when the host, the service manager and the supervisor are all down.
+For Operator decisions, the open inbox is also the delivery queue ([D120](../reviews/2026-12-13-always-on.md)). The daily job records its cutoff so a restart can recover unsent routine requests. A channel confirms with HTTP success and Telegram must also return `ok: true`. The supervisor remembers confirmed destinations and retries the rest after 1, 2, 4, 8, 16, 32 and then 60 minutes while the item stays open. Urgent items keep their own confirmation and never enter the routine batch. A crash between acceptance and recording it can repeat a notification. Notification delivery cannot approve or repeat an action.
+
+For quota warnings the key is the engine and window ID. A change of less than one poll interval (five minutes) in a provider's reported reset time counts as the same window for alerting. A failed channel retries at the next poll if the reading is still current and over the threshold. Admission uses the exact reset time. Other announcements are best effort.
+
+The supervisor pings `heartbeat_url_env` every tick. An external monitor alerts when pings stop, including when the host, service manager and supervisor are all down.
 
 ### 14. State schema (SQLite, `.holdco/state.db`)
 
@@ -283,8 +292,9 @@ The supervisor pings `heartbeat_url_env` every tick; an external cron-monitoring
 | `sessions` | id, ticket_id, parent_session (juniors), role, engine, model, effort, engine_session_id, worktree, release (the org tag it ran on), started_at, ended_at, status, turns, cost_usd, cost_source, transcript_path |
 | `ledger` | at, role, project, session_id, usd, source (`engine` / `price_table` / `reconciliation`) (append-only) |
 | `action_log` | at, actor, ticket_id, action_type, effective_tier, forced_by, inputs, outputs, score, approvals, undo |
-| `inbox` | id, kind (`t3` / `t2_objection` / `coo_timeout` / `triage` / `blocked` / `graduation` / `issue` / `manual_action` / `candidate_withdrawn`), urgency, payload, status, decided_at, decision, note, batched_at |
-| `verdicts`, `labels`, `demotions`, `canaries`, `audits` | as in evals/README.md and approvals.md |
+| `swarm_rounds` | Scope, evidence and its fingerprint, analysis allowance, decision, ticket and candidate release. One open round. Attempts use `SWARM-<id>-A`, `-B` and `-review` in the session journal. |
+| `inbox` | id, kind (`cannot_score` / `t3` / `t2_objection` / `coo_timeout` / `triage` / `blocked` / `graduation` / `issue` / `manual_action` / `candidate_withdrawn`), urgency, payload, status, decided_at, decision, note, batched_at |
+| `verdicts`, `labels`, `audit_work`, `demotions`, `audits` | Each blind label records the graded ticket snapshot and verdict reference in `audit_work`. See evals/README.md. |
 | `releases` | tag, at, watch_until, changes, status (`released` / `candidate` / `promoted` / `withdrawn`), promoted_to |
 | `replays` | candidate, ticket_id, operator_verdict, recorded_verdict, candidate_verdict, cost_usd (D54) |
 
@@ -320,7 +330,7 @@ The supervisor pings `heartbeat_url_env` every tick; an external cron-monitoring
 2. **사전 점검**: 훅 바이너리, 샌드박스 의존성, 모델 API 키, 알림 채널, 릴리스 태그 `r0` 이상 존재, 제공사 한도 미설정 경고
 3. **저장소** 열기와 마이그레이션
 4. **복구**: 이전 부팅의 임대를 즉시 만료시켜 `attempts + 1`로 재대기(`max_attempts` 초과 시 `blocked`), 종료 기록 없는 세션은 `crashed`, 닫힌 티켓의 워크트리 정리, 아직 `started`인 실행기 행동 로그 행은 결과 불명으로 티켓을 blocked하고 긴급 복구 항목을 올림(다시 실행 안 함, D85). 행에는 캡처한 출력 끝부분과 선택적 `postcheck` 결과가 남고, 멱등 키는 (티켓, 행동)마다 고정이며 실행 회차는 `HOLDCO_ATTEMPT`입니다. 정상 종료 시에는 `runtime.executor_stop_grace`(기본 30초)까지 실행 중인 실행기를 기다린 뒤에야 프로세스 그룹을 종료해 결과 불명으로 표시합니다
-5. **인터럽트**: L5면 정지 모드, 대기 중인 L4는 실행(§10)
+5. **인터럽트**는 L5를 먼저 확인합니다. 제어 파일이 없거나 읽을 수 없어도 정지합니다. 대기 중인 L4는 전체 정지가 풀린 뒤에 처리합니다(§10).
 6. **작업 시작**과 알림(부팅 ID, 커널 버전, 릴리스 태그)
 
 ### 3. 세션 관문
@@ -358,7 +368,7 @@ L4/L5면 아무것도 하지 않습니다. 매 틱 검증 대기 → 승인 대�
 - **지시문은 텍스트로만 들어갑니다.** 회사 `AGENTS.md`, 부서 헌장, 역할 프롬프트, 프로젝트의 `AGENTS.md`(또는 `CLAUDE.md`)를 커널이 읽어 붙입니다. Claude는 시스템 프롬프트에 덧붙이고, 시스템 프롬프트 옵션이 없는 Codex는 첫 입력 앞에 붙입니다.
 - **프로젝트 설정은 로드하지 않습니다.** Claude는 프로젝트 세션에서 `settingSources: []`(회사 세션은 `["project"]` + 라이브 체크아웃을 `projectConfigRoot`로), Codex는 커널이 `.holdco/sessions/` 아래에 만든 세션 전용 `CODEX_HOME`을 써서 `~/.codex`나 프로젝트의 설정이 아무것도 들어오지 않습니다. 에이전트가 프로젝트에 훅을 심어 다음 세션에서 샌드박스 밖으로 실행시키는 경로가 이걸로 닫힙니다.
 - **가드는 두 레포를 모두 압니다(D24).** Claude는 프로세스 내 `PreToolUse` 훅이 `spec.guard`를 부르고, Codex는 같은 판정 코드를 담은 컴파일 바이너리를 생성된 홈에 커맨드 훅으로 등록합니다.
-- **예산.** Claude는 엔진 안의 `maxBudgetUsd`, 비용 대신 토큰만 보고하는 Codex는 커널이 사용량 보고마다 토큰 × 가격표로 계산해 상한에서 중단합니다.
+- **예산.** Claude에는 `maxBudgetUsd`를 전달합니다. Codex는 턴 종료 시 사용량을 알려 주므로 요청 금액을 초과할 수 있습니다.
 - 회사 도구는 두 엔진 모두 같은 MCP 엔드포인트로 받습니다(D36). 엔진 고유 서브에이전트는 끕니다(D37).
 
 결과 매핑은 위 표와 같습니다. D98: 오류의 원인이 엔진 쪽(한도, 크레딧, 로그인, 장애)이면 시도 횟수 없이 재대기하고, 그 엔진은 1분(계속 실패하면 최대 30분까지 두 배씩) 기다린 뒤 세션 하나로 다시 시도합니다. 커널 검사가 스스로 종료에 이르지 못한 경우(타임아웃 종료, 시작 실패, 샌드박스 래퍼 실패)는 반려가 아니며, 1분 뒤 다시 검사하고 같은 헤드에서 두 번 그러면 `blocked`로 보냅니다. 어댑터는 엔진별 결과 타입 대신 `Outcome` 하나를 돌려주고, 인터럽트로 중단된 세션은 시도 횟수 없이 표시만 붙습니다. `max_attempts`를 넘으면 `blocked`(주인은 CEO, 없으면 운영자)가 됩니다. 원장에는 비용과 출처(`engine` 또는 `price_table`)를 함께 기록합니다.
@@ -383,21 +393,25 @@ L4/L5면 아무것도 하지 않습니다. 매 틱 검증 대기 → 승인 대�
 
 ### 10. 인터럽트와 트립와이어
 
-**인터럽트**: L1·L2는 세션을 중단하고 티켓에 `interrupt:L1/L2` 표시를 붙입니다(브랜치, 워크트리, 시도 횟수는 유지). 그래서 다음 틱에 같은 티켓이 다시 배분되어 막히기를 반복하지 않습니다. L3는 개선 세션 중단, 릴리스·개선 작업 정지, 승격 제안 동결. **L4는 일회성**입니다. 전부 중단하고 직전 릴리스 태그로 조직 파일을 복원·커밋한 뒤 L4 항목을 스스로 지우고(기록) 재개합니다. `init`이 `r0` 태그를 만들어 두므로 돌아갈 태그는 항상 있습니다. L5는 전부 중단, 실행기·위임 범위 정지, 배분 끄기, 치명 경보.
+**인터럽트**는 L1·L2 대상의 세션을 중단하고 해당 티켓에 표시를 남겨 재배정을 막습니다. 브랜치와 작업 트리, 시도 횟수는 유지합니다. L3는 개선 작업과 재평가, 릴리스, 승격을 동결합니다. L4는 세션을 중단하고 이전 태그의 조직 파일과 평가 기준을 복구한 뒤 새 릴리스로 기록합니다. 로컬 작업을 덮어써야 하거나 복구에 실패하면 L4를 유지합니다. L5는 L4보다 우선하며 전체 배정과 실행을 멈춥니다.
 
-**트립와이어**: `governance/interrupts.md` §3의 모든 항목에 감지기가 있습니다(D27). 위 표와 같습니다. 부서 지출 급증(L2), 월 몫이나 위임 범위 100%(L2), 같은 툴 오류 반복(L1), 잠긴 경로 쓰기 시도(L1 + 경보), COO의 카나리 승인(L3 + 경보), 툴 출력·diff·외부 메시지의 시크릿 패턴(L5), 릴리스 감시 기간 내 강등이나 트립와이어(L4), 감사 누락(L3). 슈퍼바이저 밖 세션의 바이너리 훅은 막고 기록할 뿐 인터럽트를 걸 수는 없습니다.
+**트립와이어**: `governance/interrupts.md` §3의 모든 항목에 감지기가 있습니다(D27). 위 표와 같습니다. 부서 지출 급증(24시간 이상 관측한 뒤 시간당 평균의 설정 배수와 세션 기준액을 모두 초과하면 종량제는 L2, 구독형 안내 모드는 부서별 시간당 한 번 경고), 월 몫이나 위임 범위 100%(L2), 같은 툴 오류 반복(L1), 잠긴 경로 쓰기 시도(L1 + 경보), COO의 카나리 승인(L3 + 경보), 툴 출력·diff·외부 메시지의 시크릿 패턴(L5), 릴리스 감시 기간 내 강등이나 트립와이어(L4), 감사 누락(L3). 슈퍼바이저 밖 세션의 바이너리 훅은 막고 기록할 뿐 인터럽트를 걸 수는 없습니다.
 
 ### 11. 작업
 
-위 표와 같습니다. 추가된 작업은 `challenge-window`(T2 이의제기 창 확정), `improvement-cycle`(주간 진단, 라벨이 충분할 때까지 휴면), `release-watch`(릴리스 후 감시 기간 동안 L4 트리거)입니다. **다이제스트는 커널이 DB에서 결정론적 섹션을 전부 직접 렌더링**하고, CEO가 있으면 서술만 더합니다. CEO 세션이 실패해도 다이제스트는 빠지지 않습니다(헌법 6.3).
+위 표와 같습니다. 추가된 작업은 `challenge-window`(T2 이의제기 창 확정), `improvement-cycle`(실적이 있는 주에 운영 진단, 10건 완료 시 2일 간격), `swarm`(일반 작업 배정 뒤 두 가설을 독립 검토), `release-watch`(릴리스 후 감시 기간 동안 L4 트리거)입니다. **다이제스트는 커널이 DB에서 결정론적 섹션을 전부 직접 렌더링**하고, CEO가 있으면 서술만 더합니다. CEO 세션이 실패해도 다이제스트는 빠지지 않습니다(헌법 6.3).
 
 ### 12. 예산
 
-세션 전(관문), 세션 중(`maxBudgetUsd`), 세션 후(원장, 추정치), 우리 코드 밖(제공사 한도)의 네 겹입니다. 위임 범위는 `action_request`가 확인하고, 월 경계는 회사 시간대를 따르며, 원장은 제공사 청구와 대조합니다.
+종량제는 모델 세션·질의·번역 모두 진행 중인 요청액을 회사·부서 월 잔액에서 먼저 뺍니다(D110). 질의와 번역은 경영진 몫에 부과합니다. 질의는 최대 5달러, 번역은 회당 0.50달러·최근 24시간 1달러 범위에서 요청하며 모든 경로에 `session_max_usd`도 적용합니다. Claude에는 `maxBudgetUsd`를 전달하고 Codex는 턴 종료 후 사용량을 보고합니다. 초과분도 전액 기록하므로 실제 지출 한도는 제공사에서 설정하세요.
+
+외부 행동은 별도 위임 범위로 관리합니다(D105). 같은 범위의 행동을 함께 집계하며, 일·주는 최근 24시간·7일, 월은 `company.timezone` 기준 매월 1일 자정부터 계산합니다. 한도와 같으면 허용합니다. USD는 명령 시작 전에 `max_cost_usd`를 반영합니다. 월이 지나도 영수증 확인 전에는 예약액을 유지합니다. 확인된 실제 금액으로 정산하고 원결제와 일치하는 전액 환불 증거가 있어야 한도를 복원합니다(D108). 수동 요청은 대기 중에도 반영하며 거절 시 해제하고 승인 시 한 건으로 기록합니다. 금액 불명 또는 `policy.t3`의 건별·월별 기준 초과는 T3, 위임 한도 초과는 최소 T2입니다. 대기 중 가격이 바뀌면 기존 승인은 무효입니다.
 
 ### 13. 알림과 데드맨 스위치
 
-위 표와 같습니다. COO 무응답이 경고 항목에 추가됐습니다. 외부 하트비트는 호스트·서비스 관리자·슈퍼바이저가 전부 죽어도 동작하는 유일한 경보입니다.
+운영자 결정이 필요한 알림은 열린 인박스 항목에서 다시 만듭니다([D120](../reviews/2026-12-13-always-on.md)). 긴급 항목은 바로 보내고 일반 항목은 정시 요약에 포함합니다. HTTP 성공 응답을 확인하고 텔레그램은 `ok: true`도 검사합니다. 수락하지 않은 채널은 1분부터 두 배씩 최대 1시간 간격으로 재시도합니다. 운영자가 결정하거나 항목이 만료되면 재시도를 중단합니다. 상대가 수락한 직후 기록 전에 중단되면 알림이 중복될 수 있습니다. 이 과정에서 승인이나 외부 행동을 반복하지 않습니다.
+
+한도 경고는 엔진과 사용 기간별로 기록합니다. 리셋 시각이 조회 간격인 5분 미만으로 달라져도 경고는 한 번만 보냅니다. 전송 실패 시 다음 조회에서도 한도 초과가 유효하면 실패한 채널에만 재시도합니다. 세션 시작 여부는 실제 리셋 시각으로 판단합니다. 다른 일반 공지는 별도로 재시도하지 않습니다. 외부 하트비트는 호스트·서비스 관리자·슈퍼바이저가 모두 중단된 상황도 감지합니다.
 
 ### 14. 상태 스키마
 

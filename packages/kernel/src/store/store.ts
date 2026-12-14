@@ -2,6 +2,7 @@
  * Company state: SQLite under `.holdco/state.db` (D6). Unreadable to agents (sandbox + guard).
  * Plain `bun:sqlite`, synchronous, WAL. Every ticket transition is appended to `ticket_events`.
  */
+import type { Usage } from "../policy/envelopes.ts"
 import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync } from "node:fs"
@@ -188,6 +189,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   ended_at INTEGER, status TEXT, turns INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
   cost_source TEXT, report TEXT, boot_id TEXT NOT NULL, engine_session_id TEXT, release TEXT
 );
+CREATE INDEX IF NOT EXISTS sessions_ticket ON sessions(ticket_id, started_at);
+CREATE INDEX IF NOT EXISTS sessions_release ON sessions(release, started_at) WHERE kind='senior';
+CREATE INDEX IF NOT EXISTS ticket_events_at ON ticket_events(at);
+CREATE INDEX IF NOT EXISTS ticket_events_history ON ticket_events(ticket_id, id);
 CREATE TABLE IF NOT EXISTS ledger (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, role TEXT NOT NULL, department TEXT NOT NULL,
   project TEXT, session_id TEXT, usd REAL NOT NULL, source TEXT NOT NULL
@@ -207,9 +212,14 @@ CREATE TABLE IF NOT EXISTS check_runs (
   statement TEXT NOT NULL, overlaid TEXT NOT NULL DEFAULT '[]', tail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS check_runs_ticket ON check_runs(ticket_id);
+CREATE INDEX IF NOT EXISTS verdicts_ticket ON verdicts(ticket_id);
 CREATE TABLE IF NOT EXISTS labels (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, action TEXT, at INTEGER NOT NULL,
   agreement INTEGER NOT NULL, operator_verdict TEXT NOT NULL, note TEXT
+);
+CREATE INDEX IF NOT EXISTS labels_ticket ON labels(ticket_id);
+CREATE TABLE IF NOT EXISTS audit_work (
+  ticket_id TEXT PRIMARY KEY, verdict_id INTEGER NOT NULL REFERENCES verdicts(id), ticket TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS demotions (action TEXT PRIMARY KEY, since INTEGER NOT NULL, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS releases (tag TEXT PRIMARY KEY, at INTEGER NOT NULL, watch_until INTEGER NOT NULL, changes TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'released', promoted_to TEXT);
@@ -229,9 +239,44 @@ CREATE TABLE IF NOT EXISTS proposals (
   ticket_id TEXT PRIMARY KEY, proposal TEXT NOT NULL, review TEXT, canary INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS audits (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, sample INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_members (
+  audit_id INTEGER NOT NULL REFERENCES audits(id), ticket_id TEXT PRIMARY KEY REFERENCES audit_work(ticket_id)
+);
+CREATE TABLE IF NOT EXISTS pilots (
+  id INTEGER PRIMARY KEY, project TEXT NOT NULL, path TEXT NOT NULL, started_at INTEGER NOT NULL, ends_at INTEGER NOT NULL,
+  sample INTEGER NOT NULL, changed_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS pilot_days (
+  pilot INTEGER NOT NULL REFERENCES pilots(id), day INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (pilot, day)
+);
+CREATE TABLE IF NOT EXISTS pilot_notes (
+  id INTEGER PRIMARY KEY, pilot INTEGER NOT NULL REFERENCES pilots(id), at INTEGER NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS swarm_rounds (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('improvement','growth')),
+  scope TEXT NOT NULL, fingerprint TEXT NOT NULL, started_at INTEGER NOT NULL, focus TEXT NOT NULL,
+  budget REAL NOT NULL, closed_at INTEGER, decision TEXT, reason TEXT, target TEXT, ticket_id TEXT UNIQUE REFERENCES tickets(id),
+  candidate TEXT REFERENCES releases(tag),
+  UNIQUE(scope, fingerprint)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS swarm_one_running ON swarm_rounds((1)) WHERE closed_at IS NULL;
+CREATE TABLE IF NOT EXISTS swarm_followups (
+  ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES swarm_rounds(ticket_id),
+  after_hours INTEGER NOT NULL CHECK(after_hours BETWEEN 1 AND 336),
+  due_at INTEGER, checked_at INTEGER, result TEXT CHECK(result IN ('observed','baseline','missing')),
+  CHECK((checked_at IS NULL) = (result IS NULL)),
+  CHECK(checked_at IS NULL OR (due_at IS NOT NULL AND checked_at >= due_at))
+);
+CREATE INDEX IF NOT EXISTS swarm_followups_due ON swarm_followups(due_at) WHERE checked_at IS NULL AND due_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS action_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, ticket_id TEXT, action TEXT NOT NULL,
   effective_tier TEXT NOT NULL, forced_by TEXT, inputs TEXT, outputs TEXT, undo TEXT, rolled_back INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS receipts (
+  log_id INTEGER NOT NULL REFERENCES action_log(id), kind TEXT NOT NULL CHECK (kind IN ('charge','refund')),
+  idem_key TEXT NOT NULL UNIQUE, max_usd REAL, lookup TEXT, requested_at INTEGER NOT NULL,
+  provider_id TEXT UNIQUE, actual_usd REAL CHECK (actual_usd >= 0), confirmed_at INTEGER, issue TEXT,
+  PRIMARY KEY (log_id, kind)
 );
 `
 
@@ -245,6 +290,16 @@ const parseTicket = (r: Record<string, unknown>): Ticket =>
  */
 export const statementHash = (t: Pick<Ticket, "done_criteria" | "checks">): string =>
   createHash("sha256").update(JSON.stringify([t.done_criteria, [...t.checks].sort()])).digest("hex").slice(0, 16)
+
+/** Both ends of the comparison are fixed before a check starts, so later merges cannot erase the audit diff. */
+export interface VerificationSubject {
+  readonly executor_version?: string
+  readonly base_sha: string
+  readonly commit_sha: string
+  readonly action: string | null
+  readonly project: string | null
+  readonly statement: string
+}
 
 /** D90: one command the kernel ran to check a ticket's branch, kept as the record of what was proven and how. */
 export interface CheckRun {
@@ -312,11 +367,11 @@ export class IllegalTransition extends Error {
   }
 }
 
-/** D85: a blocked ticket whose external run has an unknown outcome moves only through its recovery decision. */
+/** D68/D85: the recovery item owns the ticket until the Operator decides it. */
 export class HeldForRecovery extends IllegalTransition {
   constructor(ticketId: string, from: string, to: string, readonly item: number) {
     super(ticketId, from, to)
-    this.message = `ticket ${ticketId} waits on inbox #${item}: an external run's outcome is unknown; decide that item (approve = done, reject = declined) instead of moving the ticket`
+    this.message = `ticket ${ticketId} waits on inbox #${item}: recovery requires the Operator to decide that item before moving the ticket`
   }
 }
 
@@ -364,6 +419,17 @@ const ADDED_COLUMNS: ReadonlyArray<readonly [table: string, column: string, ddl:
   ["action_log", "idem_key", "TEXT"],
   ["action_log", "finished_at", "INTEGER"],
 ]
+
+export interface ActionLog {
+  readonly id: number
+  readonly at: number
+  readonly ticket_id: string | null
+  readonly action: string
+  readonly undo: string
+  readonly rolled_back: number
+  readonly status: string
+  readonly idem_key: string | null
+}
 
 export class Store {
   readonly db: Database
@@ -534,8 +600,8 @@ export class Store {
     const t = this.ticket(id)
     if (t === undefined) throw new Error(`ticket ${id} not found`)
     if (!TRANSITIONS[t.state].includes(to)) throw new IllegalTransition(id, t.state, to)
-    if (t.state === "blocked" && !this.settlingRecovery) {
-      const held = this.inboxOpen().find((i) => i.ticket_id === id && this.isUnknownOutcomeItem(i))
+    if (t.state === "blocked") {
+      const held = this.inboxOpen().find((i) => i.ticket_id === id && i.kind === "recovery")
       if (held) throw new HeldForRecovery(id, t.state, to, held.id)
     }
     const sets = ["state = ?", "updated_at = ?", "lease_holder = NULL", "lease_expires = NULL", "note = ?", "not_before = NULL"]
@@ -568,6 +634,13 @@ export class Store {
     vals.push(id)
     this.db.run(`UPDATE tickets SET ${sets.join(", ")} WHERE id = ?`, vals as Array<string | number | null>)
     this.db.run("INSERT INTO ticket_events(ticket_id, at, actor, from_state, to_state, note) VALUES (?, ?, ?, ?, ?, ?)", [id, now, actor, t.state, to, note])
+    // The delivery event starts the clock. Later edits to the ticket cannot move it.
+    if (to === "done") this.db.run("UPDATE swarm_followups SET due_at=? + after_hours * 3600000 WHERE ticket_id=?", [now, id])
+    if (to === "rolled_back") this.db.run("UPDATE swarm_followups SET due_at=NULL WHERE ticket_id=? AND checked_at IS NULL", [id])
+    if (to === "declined") {
+      this.db.run(`UPDATE inbox SET status = 'expired', decided_at = ?, note = ?
+        WHERE ticket_id = ? AND status = 'open' AND kind IN ('triage', 't3', 't2_objection', 'coo_timeout', 'manual_action')`, [now, "superseded: ticket declined", id])
+    }
     // whoever moved a blocked ticket on made the decision a `blocked` inbox item was asking for: it is superseded, not
     // left to expire later against a ticket that may have been blocked again for another reason (D85)
     if (t.state === "blocked" && to !== "blocked") {
@@ -665,6 +738,15 @@ export class Store {
   recentEvents(limit = 40): Array<{ ticket_id: string; at: number; actor: string; from_state: string | null; to_state: string; note: string | null }> {
     return this.db.query<{ ticket_id: string; at: number; actor: string; from_state: string | null; to_state: string; note: string | null }, [number]>("SELECT ticket_id, at, actor, from_state, to_state, note FROM ticket_events ORDER BY at DESC, id DESC LIMIT ?").all(limit)
   }
+  /** Editing a roadmap or setting a flag changes updated_at without moving the ticket. */
+  lastTransition(id: string) {
+    return this.db.query<{ id: number; at: number; to_state: TicketState }, [string]>(
+      "SELECT id,at,to_state FROM ticket_events WHERE ticket_id=? ORDER BY id DESC LIMIT 1").get(id)
+  }
+  completedAt(id: string) {
+    const last = this.lastTransition(id)
+    return last?.to_state === "done" ? last.at : undefined
+  }
   events(id: string): Array<{ at: number; actor: string; from_state: string | null; to_state: string; note: string | null }> {
     return this.db.query<{ at: number; actor: string; from_state: string | null; to_state: string; note: string | null }, [string]>("SELECT at, actor, from_state, to_state, note FROM ticket_events WHERE ticket_id = ? ORDER BY id").all(id)
   }
@@ -708,8 +790,23 @@ export class Store {
       [s.id, s.ticket_id, s.parent_session, s.role, s.kind, s.department, s.engine, s.model, s.worktree, s.started_at, s.boot_id, s.release],
     )
   }
-  sessionsOnRelease(release: string, since: number): Array<SessionRow> {
-    return this.db.query<SessionRow, [string, number]>("SELECT * FROM sessions WHERE release = ? AND started_at >= ? AND ended_at IS NOT NULL").all(release, since)
+  /** D118: the release that held the production lease owns the result, regardless
+   * of which evaluator judged it. A retry can run on the opposite release. */
+  canarySample(release: string, since: number) {
+    return this.db.query<{ sessions: number; verdicts: number; reject_rate: number | null }, [string, number, number]>(`
+      WITH production AS (
+        SELECT s.id, s.ticket_id
+        FROM sessions s JOIN tickets t ON t.id=s.ticket_id
+        WHERE s.release=? AND s.started_at>=? AND s.ended_at IS NOT NULL AND s.kind='senior'
+          AND t.opened_by!='smoke'
+          AND EXISTS (SELECT 1 FROM ticket_events h WHERE h.ticket_id=s.ticket_id AND h.to_state='in_progress' AND h.actor=s.id)
+      )
+      SELECT (SELECT COUNT(*) FROM production) sessions, COUNT(*) verdicts, AVG(v.verdict='reject') reject_rate
+      FROM verdicts v JOIN production p ON p.ticket_id=v.ticket_id
+      WHERE v.at>=? AND v.verdict IN ('approve','reject')
+        AND p.id=(SELECT e.actor FROM ticket_events e WHERE e.ticket_id=v.ticket_id
+          AND e.to_state='in_progress' AND e.at<=v.at ORDER BY e.id DESC LIMIT 1)
+    `).get(release, since, since)!
   }
   endSession(id: string, r: { ended_at: number; status: string; turns: number; cost_usd: number; cost_source: string; report: unknown; engine_session_id?: string | undefined }) {
     this.db.run("UPDATE sessions SET ended_at = ?, status = ?, turns = ?, cost_usd = ?, cost_source = ?, report = ?, engine_session_id = ? WHERE id = ?", [
@@ -729,13 +826,16 @@ export class Store {
     return this.db.query<SessionRow, [number]>("SELECT * FROM sessions WHERE started_at >= ? ORDER BY started_at").all(since)
   }
   sessionsForTicket(id: string): Array<SessionRow> {
-    return this.db.query<SessionRow, [string]>("SELECT * FROM sessions WHERE ticket_id = ? ORDER BY started_at").all(id)
+    return this.db.query<SessionRow, [string]>("SELECT * FROM sessions WHERE ticket_id = ? ORDER BY started_at, rowid").all(id)
   }
   charge(e: { at: number; role: string; department: string; project: string | null; session_id: string | null; usd: number; source: string }) {
     this.db.run("INSERT INTO ledger(at, role, department, project, session_id, usd, source) VALUES (?, ?, ?, ?, ?, ?, ?)", [e.at, e.role, e.department, e.project, e.session_id, e.usd, e.source])
   }
   spent(department: string, since: number): number {
     return this.db.query<{ s: number | null }, [string, number]>("SELECT SUM(usd) AS s FROM ledger WHERE department = ? AND at >= ?").get(department, since)?.s ?? 0
+  }
+  translationSpend(since: number): number {
+    return this.db.query<{ s: number | null }, [number]>("SELECT SUM(usd) AS s FROM ledger WHERE role = 'translator' AND at >= ?").get(since)?.s ?? 0
   }
   spentAll(since: number): number {
     return this.db.query<{ s: number | null }, [number]>("SELECT SUM(usd) AS s FROM ledger WHERE at >= ?").get(since)?.s ?? 0
@@ -752,12 +852,6 @@ export class Store {
     const r = this.db.run("INSERT INTO inbox(kind, ticket_id, payload, created_at, urgency) VALUES (?, ?, ?, ?, ?)", [kind, ticketId, JSON.stringify(payload), now, urgency])
     return Number(r.lastInsertRowid)
   }
-  /** Open routine items not yet included in a daily batch; marks them batched. */
-  inboxUnbatched(now: number): Array<InboxItem> {
-    const items = this.inboxOpen().filter((i) => i.batched_at === null)
-    for (const i of items) this.db.run("UPDATE inbox SET batched_at = ? WHERE id = ?", [now, i.id])
-    return items
-  }
   inboxOpen(): Array<InboxItem> {
     return this.db.query<Record<string, unknown>, []>("SELECT * FROM inbox WHERE status = 'open' ORDER BY id").all().map((r) => ({ ...r, payload: JSON.parse(String(r["payload"])) }) as unknown as InboxItem)
   }
@@ -769,10 +863,15 @@ export class Store {
   inboxDecide(id: number, status: "approved" | "rejected" | "expired", note: string, now: number): boolean {
     return this.db.run("UPDATE inbox SET status = ?, decided_at = ?, note = ? WHERE id = ? AND status = 'open'", [status, now, note, id]).changes === 1
   }
-  /** D85: is this a recovery item for a run whose outcome is unknown (it names an `unknown` action-log row)? */
+  /** Only the named run of the same ticket and action belongs to this recovery. */
+  recoveryLog(item: InboxItem): ActionLog | undefined {
+    const id = item.payload["action_log"]
+    if (item.kind !== "recovery" || typeof id !== "number") return undefined
+    const log = this.actionLog(id)
+    return log && log.ticket_id === item.ticket_id && log.action === item.payload["action"] ? log : undefined
+  }
   isUnknownOutcomeItem(item: InboxItem): boolean {
-    const logId = item.payload["action_log"]
-    return item.kind === "recovery" && typeof logId === "number" && this.actionLog(logId)?.status === "unknown"
+    return this.recoveryLog(item)?.status === "unknown"
   }
   /**
    * D85: decide an unknown-outcome recovery item and settle its ticket in one transaction: approve = it took effect
@@ -789,21 +888,9 @@ export class Store {
       if (!this.inboxDecide(itemId, decision, note, now)) throw new Error(`inbox #${itemId} was decided by someone else`)
       if (!t || t.state !== "blocked") return t?.state ?? "none" // the ticket had already ended: only the item is decided
       const to = decision === "approved" ? "done" : "declined"
-      this.settlingRecovery = true
-      try {
-        this.transition(t.id, to, "operator", decision === "approved" ? note : `${note}; the outcome was unknown and nothing is re-run`, now)
-      } finally {
-        this.settlingRecovery = false
-      }
+      this.transition(t.id, to, "operator", decision === "approved" ? note : `${note}; the outcome was unknown and nothing is re-run`, now)
       return to
     })
-  }
-  private settlingRecovery = false
-  inboxStats(since: number): { opened: number; decided: number; medianHandlingMs: number | null } {
-    const opened = this.db.query<{ n: number }, [number]>("SELECT COUNT(*) AS n FROM inbox WHERE created_at >= ?").get(since)?.n ?? 0
-    const times = this.db.query<{ d: number }, [number]>("SELECT decided_at - created_at AS d FROM inbox WHERE decided_at IS NOT NULL AND created_at >= ? ORDER BY d").all(since).map((x) => x.d)
-    const med = times.length === 0 ? null : (times[Math.floor(times.length / 2)] as number)
-    return { opened, decided: times.length, medianHandlingMs: med }
   }
 
   // ── verdicts, labels, demotions, audits ──────────────────────────────────
@@ -812,19 +899,27 @@ export class Store {
    * (a ticket has one verification at a time). The verdict and the check runs are recorded against these,
    * whichever path writes the verdict.
    */
-  setSubject(ticketId: string, subject: { commit_sha: string; statement: string }) {
+  setSubject(ticketId: string, subject: VerificationSubject) {
     this.setMeta(`subject:${ticketId}`, JSON.stringify(subject))
   }
-  subject(ticketId: string): { commit_sha: string; statement: string } | undefined {
+  subject(ticketId: string): VerificationSubject | undefined {
     const raw = this.getMeta(`subject:${ticketId}`)
-    return raw ? (JSON.parse(raw) as { commit_sha: string; statement: string }) : undefined
+    return raw ? (JSON.parse(raw) as VerificationSubject) : undefined
+  }
+  /** Execution and blind grading must refer to the same submission the judge saw. */
+  judgmentMismatch(t: Ticket, v: { statement: string | null; commit_sha: string | null }): string | undefined {
+    const subject = this.subject(t.id)
+    if (!subject?.base_sha || v.statement !== subject.statement || v.commit_sha !== subject.commit_sha) return "no approval bound to this work: judging again"
+    if (subject.action !== t.action || subject.project !== t.project) return "the action or project changed after the verdict: judging again"
+    if (v.statement !== statementHash(t)) return "the done criteria or required checks changed after the verdict: judging again against the current ones"
+    return undefined
   }
   addVerdict(v: { ticket_id: string; session_id: string; at: number; verdict: string; overall: number; confidence: string; payload: unknown }) {
     const subject = this.subject(v.ticket_id)
     this.db.run("INSERT INTO verdicts(ticket_id, session_id, at, verdict, overall, confidence, payload, commit_sha, statement) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [v.ticket_id, v.session_id, v.at, v.verdict, v.overall, v.confidence, JSON.stringify(v.payload), subject?.commit_sha ?? null, subject?.statement ?? null])
   }
-  verdictFor(ticketId: string): { verdict: string; overall: number; confidence: string; at: number; payload: string; commit_sha: string | null; statement: string | null } | undefined {
-    return this.db.query<{ verdict: string; overall: number; confidence: string; at: number; payload: string; commit_sha: string | null; statement: string | null }, [string]>("SELECT verdict, overall, confidence, at, payload, commit_sha, statement FROM verdicts WHERE ticket_id = ? ORDER BY id DESC LIMIT 1").get(ticketId) ?? undefined
+  verdictFor(ticketId: string): { id: number; session_id: string; verdict: string; overall: number; confidence: string; at: number; payload: string; commit_sha: string | null; statement: string | null } | undefined {
+    return this.db.query<{ id: number; session_id: string; verdict: string; overall: number; confidence: string; at: number; payload: string; commit_sha: string | null; statement: string | null }, [string]>("SELECT id, session_id, verdict, overall, confidence, at, payload, commit_sha, statement FROM verdicts WHERE ticket_id = ? ORDER BY id DESC LIMIT 1").get(ticketId) ?? undefined
   }
   addCheckRun(r: Omit<CheckRun, "id">) {
     this.db.run("INSERT INTO check_runs(ticket_id, session_id, at, name, command, passed, exit_code, duration_ms, commit_sha, statement, overlaid, tail, sandbox, ran) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -837,8 +932,35 @@ export class Store {
   verdictsSince(since: number): Array<{ ticket_id: string; verdict: string; overall: number; confidence: string; at: number }> {
     return this.db.query<{ ticket_id: string; verdict: string; overall: number; confidence: string; at: number }, [number]>("SELECT ticket_id, verdict, overall, confidence, at FROM verdicts WHERE at >= ? ORDER BY at").all(since)
   }
-  addLabel(l: { ticket_id: string; action: string | null; at: number; agreement: boolean; operator_verdict: string; note?: string }) {
-    this.db.run("INSERT INTO labels(ticket_id, action, at, agreement, operator_verdict, note) VALUES (?, ?, ?, ?, ?, ?)", [l.ticket_id, l.action, l.at, l.agreement ? 1 : 0, l.operator_verdict, l.note ?? null])
+  /** Keep the exact work and verdict with the grade, even if a retry changes the ticket later. */
+  addLabel(ticket: Ticket, verdict: { id: number; verdict: string }, mine: "approve" | "reject", at: number, note?: string) {
+    return this.transaction(() => {
+      const agreement = verdict.verdict === mine
+      const inserted = this.db.run(`INSERT INTO labels(ticket_id, action, at, agreement, operator_verdict, note)
+        SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM labels WHERE ticket_id = ?)`,
+        [ticket.id, ticket.action, at, agreement ? 1 : 0, mine, note ?? null, ticket.id])
+      if (!inserted.changes) throw new Error(`${ticket.id} is already graded`)
+      this.db.run("INSERT INTO audit_work(ticket_id, verdict_id, ticket) VALUES (?, ?, ?)", [ticket.id, verdict.id, JSON.stringify(ticket)])
+      return agreement
+    })
+  }
+  replayCases(limit: number) {
+    return this.db.query<{ ticket: string; head: string; operator: string; recorded: string }, [number]>(`
+      SELECT w.ticket, v.commit_sha AS head, l.operator_verdict AS operator, v.verdict AS recorded
+      FROM audit_work w JOIN labels l ON l.ticket_id = w.ticket_id JOIN verdicts v ON v.id = w.verdict_id
+      JOIN tickets t ON t.id = w.ticket_id
+      WHERE t.state IN ('done', 'declined', 'rolled_back') AND v.commit_sha <> ''
+      ORDER BY l.at DESC, l.id DESC LIMIT ?
+    `).all(limit).map((r) => ({ ...r, ticket: JSON.parse(r.ticket) as Ticket }))
+  }
+  /** One current, comparable judgment per ungraded ticket. */
+  auditCandidates(since: number) {
+    return this.db.query<{ id: string; verdictId: number; department: string; confidence: string }, [number]>(`
+      SELECT t.id, v.id AS verdictId, t.department, v.confidence
+      FROM tickets t JOIN verdicts v ON v.id = (SELECT MAX(id) FROM verdicts WHERE ticket_id = t.id)
+      WHERE v.at >= ? AND v.verdict IN ('approve', 'reject') AND t.opened_by <> 'smoke'
+        AND NOT EXISTS (SELECT 1 FROM labels WHERE ticket_id = t.id)
+    `).all(since)
   }
   labels(action?: string): Array<LabelRow> {
     return action === undefined
@@ -884,17 +1006,27 @@ export class Store {
   undemote(action: string) {
     this.db.run("DELETE FROM demotions WHERE action = ?", [action])
   }
+  canaryMissesSince(action: string, since: number): number {
+    return this.db.query<{ n: number }, [string, number]>(`
+      SELECT COUNT(*) AS n FROM inbox
+      WHERE kind = 'canary_approved' AND json_extract(payload, '$.action') = ? AND created_at >= ?
+    `).get(action, since)?.n ?? 0
+  }
+  demotedAt(action: string): number | undefined {
+    return this.db.query<{ since: number }, [string]>("SELECT since FROM demotions WHERE action = ?").get(action)?.since
+  }
   demotions(action: string): number {
-    return this.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM demotions WHERE action = ?").get(action)?.n ?? 0
+    return Number(this.demotedAt(action) !== undefined)
   }
   allDemotions(): Array<{ action: string; since: number; reason: string }> {
     return this.db.query<{ action: string; since: number; reason: string }, []>("SELECT * FROM demotions ORDER BY since").all()
   }
-  recordAudit(at: number, sample: number) {
-    this.db.run("INSERT INTO audits(at, sample) VALUES (?, ?)", [at, sample])
+  recordAudit(at: number, graded: ReadonlyArray<string>) {
+    const audit = this.db.run("INSERT INTO audits(at, sample) VALUES (?, ?)", [at, graded.length])
+    for (const id of graded) this.db.run("INSERT INTO audit_members(audit_id, ticket_id) VALUES (?, ?)", [audit.lastInsertRowid, id])
   }
-  lastAuditAt(): number | undefined {
-    return this.db.query<{ at: number }, []>("SELECT MAX(at) AS at FROM audits").get()?.at ?? undefined
+  lastAudit() {
+    return this.db.query<{ at: number; sample: number }, []>("SELECT at, sample FROM audits ORDER BY at DESC, id DESC LIMIT 1").get() ?? undefined
   }
   rollbacksSince(action: string, since: number): number {
     return this.db.query<{ n: number }, [string, number]>("SELECT COUNT(*) AS n FROM action_log WHERE action = ? AND rolled_back = 1 AND at >= ?").get(action, since)?.n ?? 0
@@ -905,7 +1037,7 @@ export class Store {
     this.db.run("INSERT INTO releases(tag, at, watch_until, changes, status) VALUES (?, ?, ?, ?, ?)", [tag, at, watchUntil, changes, status])
   }
   latestRelease(): { tag: string; at: number; watch_until: number; status: string } | undefined {
-    return this.db.query<{ tag: string; at: number; watch_until: number; status: string }, []>("SELECT tag, at, watch_until, status FROM releases WHERE status = 'released' ORDER BY at DESC LIMIT 1").get() ?? undefined
+    return this.db.query<{ tag: string; at: number; watch_until: number; status: string }, []>("SELECT tag, at, watch_until, status FROM releases WHERE status = 'released' ORDER BY at DESC, rowid DESC LIMIT 1").get() ?? undefined
   }
   candidate(): { tag: string; at: number; watch_until: number; changes: string } | undefined {
     return this.db.query<{ tag: string; at: number; watch_until: number; changes: string }, []>("SELECT tag, at, watch_until, changes FROM releases WHERE status = 'candidate' ORDER BY at DESC LIMIT 1").get() ?? undefined
@@ -971,14 +1103,10 @@ export class Store {
     return Number(r.lastInsertRowid)
   }
   /**
-   * D85: write-ahead record of an external action, committed before the command runs. `idem_key` is unique
-   * (`<ticket>:<action>:<n>`) and is handed to the command, so a script can recognise a repeat of itself.
-   */
-  /**
    * D85: claim a run of a declared executor. Refused (`held`) while a run of the same action on the same ticket is
    * `started` (still running) or `unknown` (may have taken effect: never run again on this ticket).
    */
-  beginAction(a: { at: number; actor: string; ticket_id: string; action: string; effective_tier: string; forced_by: ReadonlyArray<string>; inputs: unknown; expect_state?: string }): { id: number; idem_key: string; attempt: number } | { held: { id: number; status: string } } | { stale: string } {
+  beginAction(a: { at: number; actor: string; ticket_id: string; action: string; effective_tier: string; forced_by: ReadonlyArray<string>; inputs: unknown; expect_state?: string; billing?: boolean }): { id: number; idem_key: string; attempt: number } | { held: { id: number; status: string } } | { stale: string } {
     // IMMEDIATE: the checks and the insert hold the write lock together, so two openers cannot both pass them, and a
     // caller holding a stale copy of the ticket (another process already finished it) cannot claim it again
     return this.db.transaction(() => {
@@ -989,7 +1117,10 @@ export class Store {
       const held = this.heldAction(a.ticket_id, a.action)
       if (held) return { held }
       const n = (this.db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM action_log WHERE ticket_id = ? AND action = ?").get(a.ticket_id, a.action)?.n ?? 0) + 1
-      const idem_key = `${a.ticket_id}:${a.action}` // stable across retries, so a script can recognise a repeat of work it already half did
+      // Payment keys must also be distinct across companies sharing a provider account.
+      const scope = a.billing ? this.getMeta("billing:scope") ?? crypto.randomUUID() : ""
+      if (a.billing && !this.getMeta("billing:scope")) this.setMeta("billing:scope", scope)
+      const idem_key = `${scope ? scope + ":" : ""}${a.ticket_id}:${a.action}`
       const r = this.db.run("INSERT INTO action_log(at, actor, ticket_id, action, effective_tier, forced_by, inputs, outputs, undo, status, idem_key) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', '{}', 'started', ?)", [
         a.at, a.actor, a.ticket_id, a.action, a.effective_tier, JSON.stringify(a.forced_by), JSON.stringify(a.inputs), idem_key,
       ])
@@ -1047,11 +1178,30 @@ export class Store {
   ticketRunning(ticketId: string): boolean {
     return this.db.query<{ id: number }, [string]>("SELECT id FROM action_log WHERE ticket_id = ? AND status = 'started' LIMIT 1").get(ticketId) != null
   }
-  actionLog(id: number): { id: number; at: number; ticket_id: string | null; action: string; undo: string; rolled_back: number; status: string; idem_key: string | null } | undefined {
-    return this.db.query<{ id: number; at: number; ticket_id: string | null; action: string; undo: string; rolled_back: number; status: string; idem_key: string | null }, [number]>("SELECT id, at, ticket_id, action, undo, rolled_back, status, idem_key FROM action_log WHERE id = ?").get(id) ?? undefined
+  actionLog(id: number): ActionLog | undefined {
+    return this.db.query<ActionLog, [number]>("SELECT id, at, ticket_id, action, undo, rolled_back, status, idem_key FROM action_log WHERE id = ?").get(id) ?? undefined
   }
   markRolledBack(id: number) {
     this.db.run("UPDATE action_log SET rolled_back = 1 WHERE id = ?", [id])
+  }
+  /** Manual actions reserve a place until declined or recorded as performed, including over a month boundary. */
+  envelopeUsage(since: number, now: number): Array<Usage> {
+    const rows = this.db.query<{ at: number; action: string; inputs: string }, [number, number, number]>(`
+      SELECT CASE WHEN paid.confirmed_at IS NULL AND paid.log_id IS NOT NULL THEN MAX(a.at, ?) ELSE a.at END AS at,
+        a.action, CASE WHEN paid.actual_usd IS NULL THEN a.inputs ELSE json_set(a.inputs, '$.amount_usd',
+          CASE WHEN refunded.confirmed_at IS NOT NULL THEN 0 ELSE paid.actual_usd END) END AS inputs
+      FROM action_log a
+      LEFT JOIN receipts paid ON paid.log_id = a.id AND paid.kind = 'charge'
+      LEFT JOIN receipts refunded ON refunded.log_id = a.id AND refunded.kind = 'refund'
+      WHERE a.at >= ? OR (paid.log_id IS NOT NULL AND paid.confirmed_at IS NULL)
+      UNION ALL
+      SELECT ?, json_extract(payload, '$.action'), json_extract(payload, '$.charge')
+      FROM inbox WHERE kind = 'manual_action' AND status = 'open'
+    `).all(now, since, now)
+    return rows.map(({ at, action, inputs }) => {
+      const { envelope, amount_usd } = JSON.parse(inputs ?? "{}")
+      return { at, action, envelope: envelope ?? null, amount_usd }
+    })
   }
   actionsSince(since: number): Array<{ id: number; at: number; ticket_id: string | null; action: string; effective_tier: string }> {
     return this.db.query<{ id: number; at: number; ticket_id: string | null; action: string; effective_tier: string }, [number]>("SELECT id, at, ticket_id, action, effective_tier FROM action_log WHERE at >= ? ORDER BY at").all(since)

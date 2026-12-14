@@ -1,27 +1,30 @@
-import { Link, useLocation, useNavigate } from "@tanstack/react-router"
-import { useEffect, type ReactNode } from "react"
+import { lazyRouteComponent, Link, useLocation, useNavigate } from "@tanstack/react-router"
+import { Suspense, useEffect, type ReactNode } from "react"
 import { cx } from "zyzz"
 import { style, vars } from "../zyzz.config.ts"
 import { useSnapshot, useToastState } from "./hooks.ts"
 import { usd, left } from "./format.ts"
 import { useChatPanel, useNewTicket, useOpenTicket, useSearchState, VIEWS } from "./nav.ts"
-import { Chat } from "./Chat.tsx"
-import { NewTicket } from "./ticket/NewTicket.tsx"
-import { Drawer } from "./ticket/Drawer.tsx"
 import { Button, cn, Meter, ui, Empty } from "./ui.tsx"
 import { t, useLang } from "./i18n.ts"
 
+const Chat = lazyRouteComponent(() => import("./Chat.tsx"), "Chat")
+const NewTicket = lazyRouteComponent(() => import("./ticket/NewTicket.tsx"), "NewTicket")
+const Drawer = lazyRouteComponent(() => import("./ticket/Drawer.tsx"), "Drawer")
+
 const st = {
-  app: style({ display: "grid", gridTemplateColumns: "232px 1fr", minHeight: "100vh !custom", backgroundColor: "bg", color: "ink", fontFamily: "ui", fontSize: "md", lineHeight: 1.5, "@media (max-width: 900px)": { gridTemplateColumns: "1fr" } }),
-  rail: style({ position: "sticky", top: "0 !custom", height: "100vh !custom", borderRight: `1px solid ${vars.color.line} !custom`, backgroundColor: "surface", padding: "18px 12px !custom", display: "flex", flexDirection: "column", gap: "6px !custom", "@media (max-width: 900px)": { position: "static", height: "auto !custom", flexDirection: "row", flexWrap: "wrap", borderRight: "none !custom", borderBottom: `1px solid ${vars.color.line} !custom` } }),
-  brand: style({ display: "flex", alignItems: "baseline", gap: "10px !custom", padding: "4px 10px 14px !custom" }),
-  brandName: style({ fontSize: "17px !custom", fontWeight: 600, margin: "0 !custom" }),
+  app: style({ display: "grid", gridTemplateColumns: "232px 1fr", minHeight: "100vh !custom", backgroundColor: "bg", color: "ink", fontFamily: "ui", fontSize: "md", lineHeight: 1.5, "@media (max-width: 900px)": { gridTemplateColumns: "minmax(0, 1fr)", gridTemplateRows: "auto 1fr" } }),
+  rail: style({ position: "sticky", top: "0 !custom", height: "100vh !custom", borderRight: `1px solid ${vars.color.line} !custom`, backgroundColor: "surface", padding: "18px 12px !custom", display: "flex", flexDirection: "column", gap: "6px !custom", "@media (max-width: 900px)": { position: "static", height: "auto !custom", padding: "10px 12px !custom", flexDirection: "row", flexWrap: "wrap", alignItems: "center", borderRight: "none !custom", borderBottom: `1px solid ${vars.color.line} !custom` } }),
+  brand: style({ display: "flex", alignItems: "baseline", gap: "10px !custom", padding: "4px 10px 14px !custom", "@media (max-width: 900px)": { padding: "0 10px !custom", marginRight: "auto !custom", minWidth: "0 !custom" } }),
+  brandName: style({ fontSize: "17px !custom", fontWeight: 600, margin: "0 !custom", overflowWrap: "anywhere" }),
   rel: style({ fontFamily: "mono", fontSize: "12px !custom", color: "muted" }),
+  nav: style({ display: "grid", gap: "2px !custom", "@media (max-width: 900px)": { display: "none" } }),
+  viewPicker: style({ display: "none", "@media (max-width: 900px)": { display: "block", minHeight: "40px !custom", maxWidth: "100% !custom" } }),
   navLink: style({ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "sm", padding: "8px 10px !custom", borderRadius: "md", textDecoration: "none", color: "ink", ":hover": { backgroundColor: "surface2" } }),
   navActive: style({ backgroundColor: "kernelSoft", color: "kernel", fontWeight: 500 }),
   count: style({ fontFamily: "mono", fontSize: "11.5px !custom", padding: "1px 7px !custom", borderRadius: "pill", backgroundColor: "surface2", color: "muted" }),
   countHot: style({ backgroundColor: "signal", color: "white" }),
-  foot: style({ marginTop: "auto !custom", padding: "10px !custom", display: "grid", gap: "sm" }),
+  foot: style({ marginTop: "auto !custom", padding: "10px !custom", display: "grid", gap: "sm", "@media (max-width: 900px)": { width: "100% !custom", gap: "xs", padding: "6px 10px !custom" } }),
   status: style({ display: "flex", alignItems: "center", gap: "sm", fontSize: "sm", color: "muted" }),
   dot: style({ width: "8px !custom", height: "8px !custom", borderRadius: "pill", backgroundColor: "muted", flex: "none" }),
   dotOn: style({ backgroundColor: "ok", boxShadow: `0 0 0 3px ${vars.color.okSoft}` }),
@@ -79,7 +82,13 @@ export const Shell = ({ children }: { children: ReactNode }) => {
     <div {...st.app()}>
       <aside {...st.rail()}>
         <div {...st.brand()}><h1 {...st.brandName()}>{S?.company.name ?? "Holdco"}</h1><span {...st.rel()} title={S ? `holdco ${S.supervisor.build}` : undefined}>{S ? S.supervisor.release + (S.supervisor.candidate ? ` → ${S.supervisor.candidate}` : "") : ""}</span></div>
-        <nav style={{ display: "grid", gap: 2 }}>
+        <select {...cn(ui.input(), ui.select(), st.viewPicker())} aria-label={t("views")} value={pathname} onChange={(e) => {
+          const view = VIEWS.find(([to]) => to === e.currentTarget.value)
+          if (view) void navigate({ to: view[0], search: (prev: Record<string, unknown>) => prev })
+        }}>
+          {VIEWS.map(([to, label]) => <option key={to} value={to}>{t(label)}{counts[to]?.[0] ? ` (${counts[to][0]})` : ""}</option>)}
+        </select>
+        <nav {...st.nav()}>
           {VIEWS.map(([to, label]) => {
             const [n, hot] = counts[to] ?? [0, false]
             return <Link key={to} to={to} search={(prev: Record<string, unknown>) => prev} {...cx(st.navLink(), pathname === to && st.navActive())}>{t(label)}<Count n={n} hot={hot} /></Link>
@@ -100,9 +109,11 @@ export const Shell = ({ children }: { children: ReactNode }) => {
         </div>
       </aside>
       <main {...cx(st.main(), search.chat && st.mainChat())}>{q.isError && !S ? <Empty title={t("Dashboard unreachable")}>{q.error.message}</Empty> : children}</main>
-      {search.ticket ? <Drawer id={search.ticket} onClose={() => openTicket(null)} /> : null}
-      {search.chat ? <Chat onClose={() => setChat(false)} /> : null}
-      {search.new ? <NewTicket onClose={() => setNew(false)} /> : null}
+      <Suspense fallback={<div role="status" {...ui.muted()}>{t("Loading…")}</div>}>
+        {search.ticket ? <Drawer id={search.ticket} onClose={() => openTicket(null)} /> : null}
+        {search.chat ? <Chat onClose={() => setChat(false)} /> : null}
+        {search.new ? <NewTicket onClose={() => setNew(false)} /> : null}
+      </Suspense>
       {toast ? <div {...cn(ui.toast(), toast.error && ui.toastErr())}>{toast.text}</div> : null}
       <div {...st.help()} style={search.chat ? { display: "none" } : undefined}><span><kbd {...st.helpKbd()}>n</kbd> {t("new ticket")}</span><span><kbd {...st.helpKbd()}>c</kbd> {t("ask")}</span><span><kbd {...st.helpKbd()}>a</kbd> {t("approve")}</span><span><kbd {...st.helpKbd()}>r</kbd> {t("reject")}</span><span><kbd {...st.helpKbd()}>1</kbd>–<kbd {...st.helpKbd()}>9</kbd> {t("views")}</span><span><kbd {...st.helpKbd()}>esc</kbd> {t("close")}</span></div>
     </div>

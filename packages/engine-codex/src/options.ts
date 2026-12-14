@@ -160,7 +160,7 @@ export const toCodexOptions = (spec: SessionSpec, binary: CodexBinary, known?: R
     webSearchMode: caps.includes("web") ? "live" : "disabled",
     skipGitRepoCheck: false,
   }
-  if (spec.assignment.effort !== undefined) thread.modelReasoningEffort = spec.assignment.effort
+  if (spec.assignment.effort !== undefined) thread.modelReasoningEffort = spec.assignment.effort as NonNullable<ThreadOptions["modelReasoningEffort"]>
   const path = [...binary.pathDirs, spec.env["PATH"] ?? ""].filter((p) => p !== "").join(":")
   // The command hook is a child of the codex process and reads these to judge paths and identity
   // (packages/kernel/src/hook.ts); without them it would treat the worktree as the company root.

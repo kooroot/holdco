@@ -5,14 +5,15 @@
  */
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
-import { bwrapArgv, decideSandbox, detectSandbox, probeSandbox, seatbeltProfile } from "../src/supervisor/sandbox.ts"
+import { bwrapArgv, checkTemp, decideSandbox, detectSandbox, probeSandbox, seatbeltProfile } from "../src/supervisor/sandbox.ts"
 import { createDetachedWorktree, scrapWorktree, worktreeDir } from "../src/supervisor/worktrees.ts"
 
 describe("the wrapper", () => {
-  const policy = { writable: ["/"], denyRead: ["/", "/etc/hostname", "/no/such/path"], readable: ["/usr"] }
+  const deniedFile = realpathSync(import.meta.path)
+  const policy = { writable: ["/"], denyRead: ["/", deniedFile, "/no/such/path"], readable: ["/usr"] }
   test("bubblewrap: read-only root and a private /tmp first, then what stays readable, then what is writable, and the denials last so they win", () => {
     const argv = bwrapArgv(["sh", "-c", "true"], policy)
     expect(argv.slice(0, 12)).toEqual(["bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent"])
@@ -21,7 +22,7 @@ describe("the wrapper", () => {
     expect(at("--ro-bind", "/usr")).toBeGreaterThan(10)
     expect(at("--bind", "/")).toBeGreaterThan(at("--ro-bind", "/usr"))
     expect(at("--tmpfs", "/")).toBeGreaterThan(at("--bind", "/")) // a denied directory is masked by an empty one…
-    expect(argv.join(" ")).toContain("--ro-bind /dev/null /etc/hostname") // …and a denied file by /dev/null
+    expect(argv.slice(-7, -4)).toEqual(["--ro-bind", "/dev/null", deniedFile]) // …and a denied file by /dev/null
     expect(argv.join(" ")).not.toContain("/no/such/path") // a path that is not there needs no mask and would fail the mount
     expect(argv.slice(-4)).toEqual(["--", "sh", "-c", "true"])
   })
@@ -29,8 +30,20 @@ describe("the wrapper", () => {
     const profile = seatbeltProfile({ writable: ['/w/a "quoted" dir'], denyRead: ["/co/.holdco"] }).split("\n")
     expect(profile.slice(0, 3)).toEqual(["(version 1)", "(allow default)", '(deny file-write* (subpath "/"))'])
     expect(profile[3]).toContain('(subpath "/w/a \\"quoted\\" dir")')
-    expect(profile[3]).toContain('(subpath "/private/tmp")')
+    for (const root of ["/private/tmp", "/private/var/folders", "/private/var/tmp"]) expect(profile[3]).not.toContain(`(subpath "${root}")`)
     expect(profile.at(-1)).toBe('(deny file-read* file-write* (subpath "/co/.holdco"))') // last, so it wins over the allows above
+  })
+  test("Seatbelt gives each verification a private temporary directory and removes it afterwards", () => {
+    let path: string
+    {
+      using a = checkTemp("seatbelt")
+      using b = checkTemp("seatbelt")
+      path = a.path!
+      expect(path).not.toBe(b.path)
+      expect(a.writable).toEqual([path])
+      expect(existsSync(path)).toBe(true)
+    }
+    expect(existsSync(path)).toBe(false)
   })
 })
 
@@ -81,7 +94,8 @@ describe("what each mode decides", () => {
 describe("a worktree a check has written to is thrown away without running git in it", () => {
   const git = (cwd: string, ...args: Array<string>) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" })
   test("a hook planted through the two paths a confined check may write (the worktree, its git directory) never runs; the next checkout is clean", () => {
-    const root = mkdtempSync(NodePath.join(tmpdir(), "holdco-scrap-"))
+    const root = realpathSync(mkdtempSync(NodePath.join(tmpdir(), "holdco-scrap-")))
+    using _cleanup = { [Symbol.dispose]: () => rmSync(root, { recursive: true, force: true }) }
     const repo = NodePath.join(root, "repo")
     mkdirSync(repo)
     git(repo, "init", "-q", "-b", "main")

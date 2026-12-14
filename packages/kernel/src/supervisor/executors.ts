@@ -6,8 +6,8 @@
  *   custom  an Operator-declared argv (`company.yaml:executors`) run with an env allowlist
  * Anything else ends in the Operator's inbox as `manual_action`.
  */
+import { bindCommand, commandAssets, commandVersion } from "./artifacts.ts"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync } from "node:fs"
 import * as NodePath from "node:path"
 import type { Executor } from "../config/company.ts"
 import { durationMs } from "../config/company.ts"
@@ -222,6 +222,7 @@ export interface RunExecutorOptions {
   readonly env: Record<string, string | undefined>
   /** D85: stable per (ticket, action), passed to the command and the postcheck as HOLDCO_IDEMPOTENCY_KEY. */
   readonly idempotencyKey?: string
+  readonly maxCostUsd?: number
   /** D85: which run of that action on the ticket this is (1, 2, …), passed as HOLDCO_ATTEMPT. */
   readonly attempt?: number
   /** Aborted when the supervisor stops and its grace period for running executors has passed: the command's process group is killed. */
@@ -307,7 +308,9 @@ export const runExecutor = async (o: RunExecutorOptions): Promise<ExecResult> =>
   // Validate probe placeholders before performing an external effect.
   const check = o.executor.postcheck ? renderArgv(o.executor.postcheck, o.placeholders) : undefined
   if (typeof check === "string") return fail(check)
-  const env = { ...executorEnv(o.executor.env ?? [], o.env), ...(o.idempotencyKey ? { HOLDCO_IDEMPOTENCY_KEY: o.idempotencyKey } : {}), ...(o.attempt !== undefined ? { HOLDCO_ATTEMPT: String(o.attempt) } : {}) }
+  const env = { ...executorEnv(o.executor.env ?? [], o.env), ...(o.idempotencyKey ? { HOLDCO_IDEMPOTENCY_KEY: o.idempotencyKey } : {}), ...(o.attempt !== undefined ? { HOLDCO_ATTEMPT: String(o.attempt) } : {}), ...(o.maxCostUsd !== undefined ? { HOLDCO_MAX_COST_USD: String(o.maxCostUsd) } : {}) }
+  // The effect may replace files. Pin the undo before running it, even if its arguments depend on stdout.
+  const assets = o.executor.undo && commandAssets(o.executor.undo, o.cwd, o.env)
   const r = await runAsync(argv, o.cwd, env, durationMs(o.executor.timeout ?? "15m"), o.signal)
   const stdout = r.stdout
   const stderr = r.stderr + (r.error ? `\n${r.error}` : "")
@@ -325,12 +328,7 @@ export const runExecutor = async (o: RunExecutorOptions): Promise<ExecResult> =>
     return { ok: false, unknown: true, outputs, undo: {}, error: `${o.action} was killed before it reported (${stderr.trim().split("\n").at(-1) ?? "signal"})` }
   }
   if (r.status !== 0) return { ok: false, outputs, undo: {}, error: `${o.action} exited ${r.status ?? "by signal"}: ${stderr.trim().split("\n").at(-1) ?? ""}`.trim() }
-  let undo: Record<string, unknown> = {}
-  if (o.executor.undo) {
-    const previous = json && typeof json["previous"] === "string" ? (json["previous"] as string) : null
-    const u = renderArgv(o.executor.undo, { ...o.placeholders, previous })
-    undo = typeof u === "string" ? { kind: "executor-undo-unavailable", reason: u } : { kind: "executor-undo", action: o.action, argv: u, cwd: o.cwd, env: o.executor.env ?? [] }
-  }
+  const undo = recordedUndo(o, assets, typeof json?.["previous"] === "string" ? json["previous"] : null)
   if (check) {
     const probe = await runAsync(check, o.cwd, env, durationMs(o.executor.timeout ?? "15m"), o.signal)
     outputs["postcheck"] = { command: check, exit: probe.status, stdout: probe.stdout.slice(-4000), stderr: (probe.stderr + (probe.error ?? "")).slice(-4000) }
@@ -341,34 +339,27 @@ export const runExecutor = async (o: RunExecutorOptions): Promise<ExecResult> =>
   return { ok: true, outputs, undo }
 }
 
-/** Run a recorded `executor-undo`. */
-export const runUndo = (undo: Record<string, unknown>, env: Record<string, string | undefined>, spawn: typeof spawnSync = spawnSync): ExecResult => {
-  const argv = undo["argv"] as Array<string> | undefined
-  if (undo["kind"] !== "executor-undo" || !argv || argv.length === 0) return fail("this action has no runnable undo")
-  const [cmd, ...args] = argv as [string, ...Array<string>]
-  const r = spawn(cmd, args, { cwd: String(undo["cwd"]), encoding: "utf8", env: executorEnv((undo["env"] as Array<string>) ?? [], env), timeout: 15 * 60_000 })
-  if (r.status !== 0) return fail(`undo exited ${r.status ?? "by signal"}: ${String(r.stderr ?? "").trim()}`)
-  return { ok: true, outputs: { stdout: String(r.stdout ?? "").slice(-4000) }, undo: {} }
+export const recordedUndo = (o: RunExecutorOptions, assets: string | undefined, previous: string | null): Record<string, unknown> => {
+  if (!o.executor.undo || !assets) return {}
+  const argv = renderArgv(o.executor.undo, { ...o.placeholders, previous })
+  if (typeof argv === "string") return { kind: "executor-undo-unavailable", reason: argv }
+  return { kind: "executor-undo", action: o.action, argv, cwd: o.cwd, env: o.executor.env ?? [],
+    version: bindCommand(argv, assets) }
 }
 
-/** Undo any recorded action by its undo kind. */
-export const undoAction = (undo: Record<string, unknown>, env: Record<string, string | undefined>): ExecResult => {
-  switch (undo["kind"]) {
-    case "revert-merge":
-      return revertMerge(undo)
-    case "executor-undo":
-      return runUndo(undo, env)
-    default:
-      return fail("this action has no recorded undo; open a ticket instead")
+/** Validate before persisting a refund intent. A failed preflight has no external effect. */
+export const prepareUndo = (undo: Record<string, unknown>, env: Record<string, string | undefined>) => {
+  if (undo["kind"] === "revert-merge") return async () => revertMerge(undo)
+  const argv = undo["argv"]
+  if (undo["kind"] !== "executor-undo" || !Array.isArray(argv) || !argv.length) throw new Error("this action has no recorded undo")
+  const cwd = String(undo["cwd"])
+  const allowed = executorEnv((undo["env"] as Array<string>) ?? [], env)
+  if (undo["version"] !== commandVersion(argv, cwd, allowed)) throw new Error("recorded undo artifact changed")
+  return async (key: string, chargeId?: string): Promise<ExecResult> => {
+    const r = await runAsync(argv, cwd, { ...allowed, HOLDCO_IDEMPOTENCY_KEY: key, ...(chargeId && { HOLDCO_CHARGE_ID: chargeId }) }, 15 * 60_000)
+    if (r.status !== 0) return fail(`undo exited ${r.status ?? "by signal"}: ${r.error ?? r.stderr.trim()}`)
+    return { ok: true, outputs: { stdout: r.stdout.slice(-4000) }, undo: {} }
   }
-}
-
-/** Is the first element of an executor's argv runnable from `cwd`? (doctor) */
-export const executorCommandExists = (argv: ReadonlyArray<string>, cwd: string, env: Record<string, string | undefined>): boolean => {
-  const cmd = argv[0]
-  if (cmd === undefined) return false
-  if (cmd.includes("/")) return existsSync(NodePath.resolve(cwd, cmd))
-  return (env["PATH"] ?? "").split(NodePath.delimiter).some((d) => d !== "" && existsSync(NodePath.join(d, cmd)))
 }
 
 /** Which executor an action id maps to. Unknown kinds need an Operator-declared executor or the inbox. */

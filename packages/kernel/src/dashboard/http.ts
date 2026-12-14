@@ -9,6 +9,7 @@ import { Etag, HttpPlatform, HttpRouter } from "effect/http"
 import { act, ActionError, auditSample, chat, type DashboardContext, sessionEvents, snapshot, ticketDetail, ticketFile, ticketFiles } from "./api.ts"
 import { DashboardApi } from "./contract.ts"
 import { DashboardError } from "./schema.ts"
+import { baseline } from "../supervisor/pilot.ts"
 
 /** Run a plain function, mapping the kernel's ActionError to the API's 400. */
 const attempt = <A>(f: () => A | Promise<A>) =>
@@ -18,6 +19,7 @@ export const handlersLayer = (ctx: DashboardContext) =>
   HttpApiBuilder.group(DashboardApi, "dashboard", (h) =>
     h
       .handle("state", () => Effect.sync(() => snapshot(ctx)))
+      .handle("baseline", () => Effect.sync(() => baseline(ctx.store.db, ctx.config(), ctx.now())))
       .handle("ticket", ({ params, query }) => attempt(() => ticketDetail(ctx, params.id, { blind: query.blind === "1" })))
       .handle("files", ({ params }) => attempt(() => ticketFiles(ctx, params.id)))
       .handle("file", ({ params, query }) => attempt(() => ticketFile(ctx, params.id, query.path)))

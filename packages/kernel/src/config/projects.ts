@@ -4,6 +4,7 @@
  * through these functions so the rules are the same: ids are unique slugs, every path is a git
  * repository (made on request when it is not one yet), shares sum to at most 1, and a project with open tickets is not removed by accident.
  */
+import { changeSettings, type SaveConfig } from "./commit.ts"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import * as NodePath from "node:path"
@@ -19,6 +20,10 @@ export const PROJECT_CLASSES: ReadonlyArray<ProjectClass> = ["core", "experiment
 
 /** States in which a ticket still needs its project. */
 export const OPEN_TICKET_STATES: ReadonlyArray<Ticket["state"]> = ["new", "triaged", "in_progress", "ready_for_verification", "verified", "awaiting_approval", "rejected", "blocked"]
+
+/** A pause holds new sessions and effects. In-flight work can still settle. */
+export const projectPaused = (config: CompanyConfig, t: Ticket) =>
+  t.project !== null && config.projects.some((p) => p.id === t.project && p.paused)
 
 export class ProjectError extends Error {}
 
@@ -179,17 +184,28 @@ export const setShares = (config: CompanyConfig, shares: Readonly<Record<string,
 /** Tickets that still need the project; removal is refused while any exist unless forced. */
 export const openTicketsFor = (store: Store, id: string): Array<Ticket> => store.ticketsIn(OPEN_TICKET_STATES).filter((t) => t.project === id)
 
-export const removeProject = (config: CompanyConfig, store: Store, id: string, opts: { force?: boolean } = {}): { config: CompanyConfig; declined: Array<string> } => {
+/** Decline the whole batch and save its configuration together. A refusal or a failed save
+ * must leave earlier tickets, their history and their inbox items untouched. */
+export const removeProject = (config: CompanyConfig, store: Store, id: string, opts: {
+  force: boolean
+  saveConfig: SaveConfig
+}): Array<string> => {
   if (!config.projects.some((p) => p.id === id)) throw new ProjectError(`no project '${id}'`)
-  const open = openTicketsFor(store, id)
-  if (open.length && !opts.force) throw new ProjectError(`${id} has ${open.length} open ticket${open.length === 1 ? "" : "s"} (${open.map((t) => t.id).join(", ")}); decline them first, or remove with force to decline them all`)
-  const declined: Array<string> = []
-  if (opts.force) for (const t of open) {
-    if (t.state === "in_progress" && store.openSessions().some((s) => s.ticket_id === t.id)) throw new ProjectError(`${t.id} has a running session; stop it (Controls) before removing ${id}`)
+  const next = validated(config, config.projects.filter((p) => p.id !== id))
+  return changeSettings(store, config, opts.saveConfig, (publish) => {
+    const open = openTicketsFor(store, id)
+    if (open.length && !opts.force) throw new ProjectError(`${id} has ${open.length} open ticket${open.length === 1 ? "" : "s"} (${open.map((t) => t.id).join(", ")}). Decline them first or use --force.`)
+    const running = new Set(store.openSessions().map((s) => s.ticket_id))
+    const inbox = store.inboxOpen()
     const now = Date.now()
-    if (!TRANSITIONS[t.state].includes("declined")) store.transition(t.id, "blocked", "operator", `project ${id} removed`, now) // via blocked for the verification states
-    store.transition(t.id, "declined", "operator", `project ${id} removed`, now)
-    declined.push(t.id)
-  }
-  return { config: validated(config, config.projects.filter((p) => p.id !== id)), declined }
+    for (const t of open) {
+      if (t.lease_holder || running.has(t.id) || store.ticketRunning(t.id)) throw new ProjectError(`${t.id} has a running session or command. Wait for it to settle before removing ${id}.`)
+      const recovery = inbox.find((i) => i.ticket_id === t.id && i.kind === "recovery")
+      if (recovery) throw new ProjectError(`decide recovery inbox #${recovery.id} for ${t.id} before removing ${id}`)
+      if (!TRANSITIONS[t.state].includes("declined")) store.transition(t.id, "blocked", "operator", `project ${id} removed`, now)
+      store.transition(t.id, "declined", "operator", `project ${id} removed`, now)
+    }
+    publish(next, `project remove ${id}`)
+    return open.map((t) => t.id)
+  })
 }

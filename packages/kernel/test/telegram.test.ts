@@ -1,13 +1,14 @@
 /** Telegram bridge (D56) against a fake Bot API: announcements with buttons, callbacks, commands, and the chat guard. */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
 import { Schema } from "effect"
+import { commandVersion } from "../src/supervisor/artifacts.ts"
 import { CompanyConfig } from "../src/config/company.ts"
 import { renderCompanyYaml, scaffold } from "../src/scaffold/scaffold.ts"
-import { Store } from "../src/store/store.ts"
+import { statementHash, Store } from "../src/store/store.ts"
 import { readControl } from "../src/supervisor/control.ts"
 import { TelegramBridge, telegramConfig } from "../src/supervisor/telegram.ts"
 
@@ -42,6 +43,7 @@ beforeAll(() => {
   store = Store.open(dir)
   const t = store.createTicket({ department: "engineering", title: "Settlement fee at checkout", goal: "net amount shown", why: "objective 1", done_criteria: ["tests pass"], opened_by: "ceo", project: config.projects[0]!.id, state: "awaiting_approval", action: "code.merge.app", now })
   store.db.run("UPDATE tickets SET approval_stage = 'inbox' WHERE id = ?", [t.id])
+  store.setSubject(t.id, { base_sha: "base", commit_sha: "", action: t.action, project: t.project, statement: statementHash(t) })
   store.addVerdict({ ticket_id: t.id, session_id: "v", at: now, verdict: "approve", overall: 3.5, confidence: "high", payload: { summary: "fee applied consistently" } })
   store.inboxAdd("t3", t.id, { title: "Merge settlement fee" }, now)
   const b = store.createTicket({ department: "research", title: "Chain choice", goal: "g", why: "w", done_criteria: ["d"], opened_by: "ceo", project: config.projects[0]!.id, state: "blocked", action: "research.report", now })
@@ -93,10 +95,12 @@ describe("telegram bridge", () => {
   test("/audit (D74): the sample as blind cards; a button grades it, reveals the judge, and the last grade closes the week", async () => {
     const b = bridge()
     const before = sent().length
+    store.db.run("UPDATE tickets SET note = 'judge-only decision' WHERE id = 'ENG-1'")
     expect(await b.command("/audit")).toContain("1 to grade")
     const card = sent().slice(before).find((m) => m.text.includes("🧾"))!
     expect(card.text).toContain("<code>ENG-1</code>")
     expect(card.text).toContain("Done criteria")
+    expect(card.text).not.toContain("judge-only decision")
     expect(card.text).not.toContain("approve") // blind: no verdict on the card
     expect(card.reply_markup.inline_keyboard[0].map((k: any) => k.callback_data)).toEqual(["g:ENG-1:approve", "g:ENG-1:reject"])
     queue = [{ update_id: 9, callback_query: { id: "cq9", from: { id: 4242 }, message: { message_id: 9, chat: { id: 4242 }, text: card.text }, data: "g:ENG-1:reject" } }]
@@ -104,7 +108,7 @@ describe("telegram bridge", () => {
     expect(calls.filter((c) => c.method === "answerCallbackQuery").at(-1)?.body.text).toContain("judge: approve — disagree")
     expect(store.labeledTicketIds().has("ENG-1")).toBe(true)
     expect(sent().at(-1)?.text).toContain("Weekly audit complete")
-    expect(store.lastAuditAt()).not.toBeNull()
+    expect(store.lastAudit()?.sample).toBe(1)
     expect(await b.command("/audit")).toContain("Nothing to grade")
   })
   test("/quota (D72): the plans' windows as meters, with the kernel's verdict; before any reading it says so", async () => {
@@ -172,5 +176,22 @@ describe("telegram bridge", () => {
     expect(readControl(dir)).toMatchObject([{ level: "L5", target: "*", reason: "runaway spend" }])
     expect(await b.command("/resume *")).toContain("Resumed L5")
     spawnSync("git", ["status"], { cwd: dir })
+  })
+  test("recovery cards identify immediate undo and never show an automatic rejection deadline", async () => {
+    const b = bridge()
+    const action = "deploy.staging"
+    const t = store.createTicket({ department: "engineering", title: "deploy", goal: "healthy", why: "incident", done_criteria: ["healthy"], opened_by: "operator", state: "blocked", action, now })
+    const marker = NodePath.join(dir, "applied")
+    writeFileSync(marker, "")
+    const log = store.logAction({ at: now, actor: "kernel", ticket_id: t.id, action, effective_tier: "T1", forced_by: [], inputs: {}, outputs: {}, undo: { kind: "executor-undo", action, argv: ["rm", "applied"], cwd: dir, version: commandVersion(["rm", "applied"], dir, process.env), env: [] } })
+    const id = store.inboxAdd("recovery", t.id, { title: "Inspect deployment", action, action_log: log, reject: "undo the deployment" }, now, "urgent")
+    await b.announce()
+    const card = sent().find((m) => m.text.includes("Inspect deployment"))!
+    expect(card.text).toContain("undo the deployment")
+    expect(card.text).not.toContain("rejects itself")
+    expect(card.reply_markup.inline_keyboard[0][1]).toMatchObject({ text: "↩ Reject and undo", callback_data: `r:${id}` })
+    await b.command(`/reject ${id}`)
+    expect(store.ticket(t.id)?.state).toBe("rolled_back")
+    expect(existsSync(marker)).toBe(false)
   })
 })

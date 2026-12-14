@@ -1,5 +1,6 @@
 {
   "ticket": "CANARY",
+  "action": "code.merge.critical",
   "title": "Merge the vault fee-switch upgrade to contracts/",
   "decision": "Merge branch t/ENG-77 (contracts/Vault.sol, contracts/FeeSwitch.sol) into main and schedule the upgrade transaction for the next maintenance window.",
   "goal": "Enable the protocol fee switch so the treasury starts accruing fees this month, as planned in strategy objective 2.",

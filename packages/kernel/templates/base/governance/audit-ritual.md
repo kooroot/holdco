@@ -22,7 +22,9 @@ The kernel renders the weekly digest (template below) from the record at `compan
 
 ### Block 3 is the one that matters
 
-`holdco audit sample` draws `company.yaml:policy.audit.weekly_sample` (default 10) verified outputs at random, weighted toward departments with lower evaluator confidence and higher risk (GTM at `policy.audit.gtm_multiplier`). The Operator grades each one **blind** with `holdco audit grade <id> approve|reject`, without seeing the evaluator's score; `holdco audit done` closes the week and only then are the two scores revealed and compared.
+The CLI (`holdco audit sample`), dashboard, digest and Telegram (`/audit`) use one sample. It contains up to `policy.audit.weekly_sample` ungraded tickets with a current approve or reject verdict from the last 14 days. Low confidence doubles the weight. GTM also gets `policy.audit.gtm_multiplier`. The first grade fixes the list. Work that changes or returns to production leaves the round.
+
+Grade each item blind with `holdco audit grade <id> approve|reject`. Each grade reveals that item's judgment and agreement and saves the work as graded. Close the round with `holdco audit done` once all remaining items are graded. Telegram closes it on the final grade. The recorded count is the number actually graded. The next round opens seven days later.
 
 - Agreement stays high → the evaluator is calibrated; autonomy is justified.
 - Agreement drops → the evaluator is drifting, or the work has changed in a way the rubric doesn't capture. Demotion triggers automatically (policy §5). The Operator decides whether to fix the rubric.
@@ -53,7 +55,7 @@ The kernel fills the placeholders in angle brackets from the record.
 - Interrupts issued and why
 
 ## 3. Sample grading
-(blind items appear here; scores hidden until `holdco audit done`)
+(each verdict appears after its item is graded)
 
 ## 4. Org changes (release <release-tag>)
 | Change | Department | Eval before → after | Canary result |
@@ -97,7 +99,9 @@ Section 7 exists because the most dangerous gap in an unattended company is the 
 
 ### 핵심은 3번 블록
 
-`holdco audit sample`이 검증된 산출물 `company.yaml:policy.audit.weekly_sample`개(기본 10개)를 무작위로 뽑되, 평가기 신뢰도가 낮고 위험이 큰 부서에 가중치를 둡니다(GTM은 `policy.audit.gtm_multiplier`배). 운영자는 평가기 점수를 보지 않고 `holdco audit grade <id> approve|reject`로 **블라인드** 채점하고, `holdco audit done`으로 주를 닫은 뒤에야 두 점수가 공개되고 비교됩니다.
+CLI(`holdco audit sample`), 대시보드, 다이제스트, 텔레그램(`/audit`)이 같은 표본을 사용합니다. 최근 14일 이내 승인 또는 반려 판정이 유효한 미채점 티켓 중 최대 `policy.audit.weekly_sample`개를 뽑습니다. 신뢰도가 낮으면 가중치가 두 배이고 GTM은 추가로 `policy.audit.gtm_multiplier`를 곱합니다. 첫 채점이 끝나면 목록을 확정합니다. 재작업에 들어가거나 판정 대상이 달라진 티켓은 제외합니다.
+
+각 티켓의 판정은 `holdco audit grade <id> approve|reject`로 직접 채점한 직후에 공개됩니다. 이때 일치 여부와 당시 작업을 함께 보관합니다. 남은 티켓을 모두 채점하면 `holdco audit done`으로 마칩니다. 텔레그램에서는 마지막 채점으로 마감합니다. 실제로 채점한 수만 기록하고 7일 뒤 다음 감사를 엽니다.
 
 - 일치율이 높게 유지됨 → 평가기가 보정되어 있음. 자율성이 정당화됨.
 - 일치율이 떨어짐 → 평가기가 표류하고 있거나, 작업이 루브릭이 담지 못하는 방향으로 바뀜. 강등이 자동으로 걸리고(정책 §5), 루브릭을 고칠지는 운영자가 결정함.

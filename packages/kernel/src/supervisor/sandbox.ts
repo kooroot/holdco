@@ -5,12 +5,12 @@
  * anywhere the kernel can. Here it is wrapped by the host's own sandbox so that it writes only to the worktree it
  * checks (and a private temporary directory), and cannot read the paths no session may read.
  *
- * Files only. The network is left as the host has it: a verify command may need a registry or a local server, and an
+ * Recovery checks also disable networking. For ordinary checks the network is left as the host has it: a verify command may need a registry or a local server, and an
  * egress allow-list is a separate piece of work. The env passed to the command is already stripped of secrets.
  *
  * Two mechanisms, one per host: bubblewrap on Linux, sandbox-exec (Seatbelt) on macOS. Neither is trusted because it
  * is installed: `probe` runs four commands through the wrapper and looks at the filesystem afterwards, and the
- * sandbox is used only on a host where all three behaved.
+ * sandbox is used only on a host where all four behaved.
  */
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -29,6 +29,8 @@ export interface CheckPolicy {
    * /tmp, so a project that lives under /tmp (whose dependencies the worktree links to) is bound back read-only.
    */
   readonly readable?: ReadonlyArray<string>
+  /** Recovery exercises cannot contact a live provider. */
+  readonly offline?: boolean
 }
 
 /** Symlinks resolved where the path exists: Seatbelt matches real paths (`/tmp` is `/private/tmp` on macOS), and bubblewrap binds them. */
@@ -47,7 +49,7 @@ export const detectSandbox = (platform: NodeJS.Platform = process.platform, whic
 export const bwrapArgv = (argv: ReadonlyArray<string>, p: CheckPolicy): Array<string> => [
   // --unshare-pid before --proc: the command gets a /proc of its own processes only. With the host's, a process of the
   // same user is a way around every mount here (/proc/<pid>/root is that process's unconfined filesystem) and can be signalled.
-  "bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent",
+  "bwrap", "--unshare-pid", ...(p.offline ? ["--unshare-net"] : []), "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent",
   ...(p.readable ?? []).map(real).filter(existsSync).flatMap((r) => ["--ro-bind", r, r]),
   ...p.writable.map(real).filter(existsSync).flatMap((w) => ["--bind", w, w]),
   ...p.denyRead.map(real).filter(existsSync).flatMap((d) => (isDir(d) ? ["--tmpfs", d] : ["--ro-bind", "/dev/null", d])),
@@ -57,20 +59,31 @@ export const bwrapArgv = (argv: ReadonlyArray<string>, p: CheckPolicy): Array<st
 const sbpl = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
 
 /**
- * Seatbelt: everything allowed, then every write denied except under the writable paths and the system's temporary
- * and device paths, then reads of the denied paths refused. The last matching rule wins.
+ * Seatbelt: writes only under the explicitly writable paths and to the listed devices. An entire system
+ * temporary directory can contain other checkouts, the company and other sessions' files.
  */
 export const seatbeltProfile = (p: CheckPolicy): string => [
   "(version 1)",
   "(allow default)",
+  ...(p.offline ? ["(deny network*)"] : []),
   '(deny file-write* (subpath "/"))',
-  `(allow file-write* ${[...p.writable.map(real), "/private/tmp", "/private/var/folders", "/private/var/tmp"].map((w) => `(subpath ${sbpl(w)})`).join(" ")} (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))`,
+  `(allow file-write* ${p.writable.map(real).map((w) => `(subpath ${sbpl(w)})`).join(" ")} (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))`,
   ...p.denyRead.map(real).map((d) => `(deny file-read* file-write* (subpath ${sbpl(d)}))`),
 ].join("\n")
 
 export const seatbeltArgv = (argv: ReadonlyArray<string>, p: CheckPolicy): Array<string> => ["sandbox-exec", "-p", seatbeltProfile(p), ...argv]
 
 export const wrap = (kind: SandboxKind, argv: ReadonlyArray<string>, p: CheckPolicy): Array<string> => (kind === "bwrap" ? bwrapArgv(argv, p) : seatbeltArgv(argv, p))
+
+/** Bubblewrap mounts its own /tmp. Seatbelt needs one directory per verification, removed even on abort. */
+export const checkTemp = (kind: SandboxKind | undefined) => {
+  const dir = kind === "seatbelt" ? realpathSync(mkdtempSync(NodePath.join(tmpdir(), "holdco-check-"))) : undefined
+  return {
+    path: kind === "bwrap" ? "/tmp" : dir,
+    writable: dir ? [dir] : [],
+    [Symbol.dispose]() { if (dir) rmSync(dir, { recursive: true, force: true }) },
+  }
+}
 
 export interface ProbeResult {
   readonly ok: boolean

@@ -3,7 +3,7 @@
  * from the store and the session journals — not from the Operator's grades alone. Rendered as the
  * evidence section of the Improvement prompt, so proposals name a recurring cause with numbers.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import * as NodePath from "node:path"
 import type { Store } from "../store/store.ts"
 
@@ -34,9 +34,10 @@ export const collectSignals = (root: string, store: Store, since: number, now: n
   const sessions = store.allSessionsSince(since)
   const cost = (id: string) => sessions.filter((s) => s.ticket_id === id).reduce((a, s) => a + s.cost_usd, 0)
 
-  const rejections = store.verdictsSince(since).filter((v) => v.verdict === "reject").map((v) => {
-    const full = store.verdictFor(v.ticket_id)
-    const payload = full ? (JSON.parse(full.payload) as { summary?: string; failures?: Array<{ criterion: string; evidence: string }> }) : {}
+  const rejections = store.db.query<{ ticket_id: string; payload: string }, [number]>(
+    "SELECT ticket_id, payload FROM verdicts WHERE at >= ? AND verdict='reject' ORDER BY at DESC, id DESC"
+  ).all(since).map((v) => {
+    const payload = JSON.parse(v.payload) as { summary?: string; failures?: Array<{ criterion: string; evidence: string }> }
     return { ticket_id: v.ticket_id, action: store.ticket(v.ticket_id)?.action ?? null, summary: payload.summary ?? "", failures: (payload.failures ?? []).map((f) => `${f.criterion}: ${f.evidence}`.slice(0, 200)) }
   })
 

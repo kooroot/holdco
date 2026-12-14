@@ -51,7 +51,7 @@ export const writeHome = (plan: CodexPlan): void => {
 }
 
 const run = async (spec: SessionSpec, onEvent: (e: SessionEvent) => void, signal: AbortSignal): Promise<Outcome> => {
-  if (spec.price === undefined) throw new Error(`no price for codex model '${spec.assignment.model}'; spend cannot be metered`)
+  if (spec.price === undefined && spec.auth.mode !== "subscription") throw new Error(`no price for codex model '${spec.assignment.model}'; spend cannot be metered`)
   const { binary, known } = client()
   const plan = toCodexOptions(spec, binary, known)
   writeHome(plan)
@@ -194,25 +194,61 @@ export const probe = async (ctx: ProbeContext, binary: CodexBinary = resolveCode
 /** A model the client lists, for the stand-in turn: the tools a client offers depend on the model's catalog entry. */
 const probeModel = (binary: CodexBinary): string => models(binary).find((m) => !m.hidden)?.id ?? "gpt-6.1-sol"
 
-export interface CodexModel { readonly id: string; readonly hidden: boolean; readonly efforts: ReadonlyArray<string> }
+export interface CodexModel { readonly id: string; readonly hidden: boolean; readonly efforts: ReadonlyArray<string>; readonly minClient?: string }
 const modelCache = new Map<string, ReadonlyArray<CodexModel>>()
-/** The models the client's own catalog lists (`codex debug models`): what this client can run. Empty when it cannot be read. */
-export const models = (binary: CodexBinary = resolveCodexBinary()): ReadonlyArray<CodexModel> => {
-  const cached = modelCache.get(binary.path)
-  if (cached) return cached
-  const home = mkdtempSync(join(tmpdir(), "holdco-codex-models-"))
-  const r = spawnSync(binary.path, ["debug", "models"], { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024, env: { PATH: process.env["PATH"] ?? "", HOME: home, CODEX_HOME: home } })
-  rmSync(home, { recursive: true, force: true })
-  const out = (() => {
-    try {
-      const list = (JSON.parse(r.stdout) as { models?: ReadonlyArray<{ slug?: string; visibility?: string; supported_reasoning_levels?: ReadonlyArray<{ effort?: string }> }> }).models ?? []
-      return list.filter((m) => typeof m.slug === "string").map((m) => ({ id: m.slug as string, hidden: m.visibility !== "list", efforts: (m.supported_reasoning_levels ?? []).map((l) => l.effort ?? "").filter((e) => e !== "") }))
-    } catch {
-      return []
+
+/** Read models from Codex's live-refreshed `~/.codex/models_cache.json` (contains newly released models like gpt-6.3-astra before a CLI upgrade). */
+export const readCachedModels = (env: Record<string, string | undefined> = process.env): Array<CodexModel> => {
+  const home = env["CODEX_HOME"] ?? join(env["HOME"] ?? "", ".codex")
+  const file = join(home, "models_cache.json")
+  if (!existsSync(file)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+      models?: ReadonlyArray<{ slug?: string; visibility?: string; minimal_client_version?: string; supported_reasoning_levels?: ReadonlyArray<{ effort?: string }> }>
     }
-  })()
-  modelCache.set(binary.path, out)
-  return out
+    return (parsed.models ?? [])
+      .filter((m) => typeof m.slug === "string")
+      .map((m) => ({
+        id: m.slug as string,
+        hidden: m.visibility !== "list",
+        efforts: (m.supported_reasoning_levels ?? []).map((l) => l.effort ?? "").filter((e) => e !== ""),
+        ...(typeof m.minimal_client_version === "string" ? { minClient: m.minimal_client_version } : {}),
+      }))
+  } catch {
+    return []
+  }
+}
+
+/** The models the client can run: `~/.codex/models_cache.json` merged with `codex debug models`. Empty when neither can be read. */
+export const models = (binary: CodexBinary = resolveCodexBinary(), env: Record<string, string | undefined> = process.env): ReadonlyArray<CodexModel> => {
+  let bundled = modelCache.get(binary.path)
+  if (!bundled) {
+    const home = mkdtempSync(join(tmpdir(), "holdco-codex-models-"))
+    const r = spawnSync(binary.path, ["debug", "models"], { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024, env: { PATH: process.env["PATH"] ?? "", HOME: home, CODEX_HOME: home } })
+    rmSync(home, { recursive: true, force: true })
+    bundled = (() => {
+      try {
+        const list = (JSON.parse(r.stdout) as { models?: ReadonlyArray<{ slug?: string; visibility?: string; minimal_client_version?: string; supported_reasoning_levels?: ReadonlyArray<{ effort?: string }> }> }).models ?? []
+        return list
+          .filter((m) => typeof m.slug === "string")
+          .map((m) => ({
+            id: m.slug as string,
+            hidden: m.visibility !== "list",
+            efforts: (m.supported_reasoning_levels ?? []).map((l) => l.effort ?? "").filter((e) => e !== ""),
+            ...(typeof m.minimal_client_version === "string" ? { minClient: m.minimal_client_version } : {}),
+          }))
+      } catch {
+        return []
+      }
+    })()
+    modelCache.set(binary.path, bundled)
+  }
+  const live = readCachedModels(env)
+  if (live.length === 0) return bundled
+  const merged = new Map<string, CodexModel>()
+  for (const m of live) merged.set(m.id, m)
+  for (const m of bundled) if (!merged.has(m.id)) merged.set(m.id, m)
+  return [...merged.values()]
 }
 
 /** `codex login status` against the Operator's own CODEX_HOME (never a session home). */
@@ -276,11 +312,14 @@ export const translate = async (req: TranslateRequest): Promise<TranslateResult>
   const codex = new Codex({ codexPathOverride: binary.path, env: { ...req.env, PATH: req.env["PATH"] ?? process.env["PATH"] ?? "" } as Record<string, string> })
   const thread = codex.startThread({ model: req.model, sandboxMode: "read-only", workingDirectory: req.cwd, skipGitRepoCheck: true, networkAccessEnabled: false, modelReasoningEffort: "low" })
   const prompt = `Translate each string of this JSON array into ${req.to} for an AI company's human owner. Keep ticket ids (ENG-1), file paths, commands, code, URLs, product and model names and numbers exactly. Plain, terse; keep line breaks. Reply with exactly one JSON array of ${req.texts.length} strings in the same order and nothing else.\n\n${JSON.stringify(req.texts)}`
-  const r = await thread.run(prompt, { outputSchema: { type: "array", items: { type: "string" } } })
-  const m = /\[[\s\S]*\]/.exec(r.finalResponse)
-  const out = m ? (JSON.parse(m[0]) as Array<string>) : undefined
-  if (!out || out.length !== req.texts.length) throw new Error(`translate: expected ${req.texts.length} texts, got ${out?.length ?? 0}`)
-  return { texts: out, costUsd: r.usage && req.price ? costUsd(r.usage, req.price) : 0 }
+  const r = await thread.run(prompt, { outputSchema: { type: "array", items: { type: "string" } }, signal: AbortSignal.timeout(req.timeoutMs) })
+  const cost = r.usage && req.price ? costUsd(r.usage, req.price) : 0
+  try {
+    const m = /\[[\s\S]*\]/.exec(r.finalResponse)
+    return { texts: m ? JSON.parse(m[0]) : [], costUsd: cost }
+  } catch {
+    return { texts: [], costUsd: cost, error: "invalid translation JSON" }
+  }
 }
 
 /** D82: one read-only turn with a structured answer; Codex has no system prompt, so the instructions lead the prompt. */
@@ -294,8 +333,12 @@ export const ask = async (req: AskRequest): Promise<AskResult> => {
   try {
     const r = await thread.run(`${req.system}\n\nAnswer from the text below only; run no commands and read no files.\n\n${req.prompt}`, { outputSchema: req.schema, signal: controller.signal })
     const m = /\{[\s\S]*\}/.exec(r.finalResponse)
-    if (!m) throw new Error("ask: the model returned no structured answer")
-    return { output: JSON.parse(m[0]) as unknown, costUsd: r.usage && req.price ? costUsd(r.usage, req.price) : 0 }
+    const cost = r.usage && req.price ? costUsd(r.usage, req.price) : 0
+    try {
+      return { output: m ? JSON.parse(m[0]) : null, costUsd: cost }
+    } catch {
+      return { output: null, costUsd: cost, error: "invalid answer JSON" }
+    }
   } catch (e) {
     throw controller.signal.aborted ? new Error(`ask: no answer within ${Math.round(req.timeoutMs / 1000)}s`) : e
   } finally {

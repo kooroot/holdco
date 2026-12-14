@@ -59,6 +59,7 @@ Secrets never appear. Fields that need one (`bot_token_env`, `webhook_env`, `hea
 | No evaluator ⇒ tier ≥ T2 | `cannot be below T2` |
 | T1 ⇒ envelope or gate | `T1 needs an envelope or at least one gate` |
 | Envelope references exist | `unknown envelope` |
+| A positive `actions[].max_cost_usd` is valid only for an envelope with `unit: usd` | `max_cost_usd requires a USD envelope` |
 | Reserved namespaces (`legal.`, `credentials.`, `governance.`, `operator.`, `prod.irreversible.`) ⇒ T3 + never | `reserved namespace` |
 | Executors name registered actions, never merges or branches, and carry no shell syntax | `not a registered action`, `no executor allowed`, `drop shell syntax` |
 
@@ -118,9 +119,12 @@ The registry tier is a starting point. The tier the supervisor enforces is compu
 effective = registry tier
           + one step per active demotion          (automatic, immediate)
           then T2 → T3 if executive ≠ "ceo+coo"   (no second key)
+          then T3 for unknown or over-threshold USD charges
 ```
 
 For merges, `tierForChange` goes one step further: if the diff touches a locked path or an approval-required path (the CEO, COO and Verification definitions; in a project, its fixed and configured locked paths), the merge is T3 whatever its action id says.
+
+For external purchases `actions[].max_cost_usd` is the maximum charge per execution. With a USD envelope, an executor requires that price and a separate `receipt` lookup (D108). A manual USD action without a price needs T3. The kernel checks commitments against the shared envelope and both `policy.t3` thresholds. A `rollback-tested` gate requires `projects[].checks.rollback-tested` and a declared executor must include `undo`. See [payment and recovery contracts](08-execution-and-release.md#payment-receipts-d108).
 
 Promotion is never automatic. When an action meets the graduation rule, the supervisor files an inbox item with the evidence; the Operator approves by editing `company.yaml` (or `holdco promote <action>`, which edits it on the Operator's behalf and commits). Demotions live in the state database and clear only when the action re-graduates.
 
@@ -169,6 +173,8 @@ The supervisor watches `company.yaml`. A changed file is validated first; if inv
 레지스트리 등급은 시작점입니다. 슈퍼바이저가 실제로 집행하는 등급은 `effectiveTier`가 계산합니다. 레지스트리 등급에서 활성 강등 하나마다 한 단계 올리고(자동, 즉시), 그 결과가 T2인데 경영진이 `ceo+coo`가 아니면 T3로 올립니다(두 번째 열쇠 없음).
 
 머지에는 `tierForChange`가 한 단계 더 적용됩니다. diff가 잠긴 경로나 승인 필요 경로(CEO·COO·검증 정의, 프로젝트에서는 고정·설정된 잠금 경로)를 건드리면 행동 ID와 무관하게 T3입니다.
+
+외부 결제의 `actions[].max_cost_usd`는 실행 한 번당 최대 금액입니다. `unit: usd`인 실행기는 이 값과 별도 `receipt` 조회 명령이 필요합니다(D108). 가격이 없는 수동 결제는 T3입니다. 커널은 예약액을 위임 한도 및 `policy.t3`의 건별·월별 기준과 대조합니다. `rollback-tested`에는 `projects[].checks.rollback-tested`가 필요하며 실행기를 선언하면 `undo`도 필수입니다. [결제 및 복구 계약](08-execution-and-release.md#결제와-환불-d108)을 참조하세요.
 
 승격은 절대 자동이 아닙니다. 행동이 승격 기준을 충족하면 슈퍼바이저가 근거와 함께 인박스 항목을 올리고, 운영자가 `company.yaml`을 고쳐 승인합니다(`holdco promote <action>`은 운영자를 대신해 파일을 고치고 커밋). 강등은 상태 DB에 있고, 그 행동이 다시 승격될 때만 해제됩니다.
 

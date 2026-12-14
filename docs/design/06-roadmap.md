@@ -19,7 +19,9 @@ Each milestone ends with something that runs and an exit check that can fail.
 | M6 | Improvement and dual control | Replay gate (D54), candidate releases with canary traffic (D53), canary injection, COO review job, graduation proposals, declared executors and GitHub merges (D50, D51) | **Done in simulation.** A seeded judge regression is rejected by the replay gate; a seeded demotion withdraws the candidate; an approved promotion lands in `company.yaml`. Still open: the same with real models after M5 |
 | M7 | Hardening and reach | Separate OS user or container for sessions (R5); more engines behind the same contract; Rust hook only if latency matters | Sessions cannot write the company repo even without the sandbox; a third engine passes the compensation test and runs a ticket end to end |
 
-M5 needs a real project. The Operator's current main project is the natural candidate.
+Run `holdco pilot baseline` to review the last 14 complete local days. This is a historical comparison. It cannot prove the approval policy or who was in an earlier audit sample.
+
+Use [the Operator guide](../operator-guide.md#two-week-pilot-m5) for a prospective run. Measure one active T3 project over 14 elapsed days. Record one completed project sample each week, median decision wait, requests per completed ticket and any interruptions or incidents. `complete` reports data coverage. `operator_review` additionally requires the configured number of graded tickets and full agreement in both weeks, declines in both total and non-approval requests per completion with no increase in median wait, no expired or unanswered items and no recorded incident or recovery signals. The Operator decides on any policy change. A simulated run verifies the instrumentation only.
 
 ### Test strategy
 
@@ -68,7 +70,9 @@ M5 needs a real project. The Operator's current main project is the natural cand
 | M6 | 개선과 이중 통제 | 리플레이 게이트(D54), 카나리 트래픽을 받는 후보 릴리스(D53), 카나리 주입, COO 검토 작업, 승격 제안, 선언형 실행기와 GitHub 머지(D50, D51) | **시뮬레이션에서 완료.** 심어둔 심판 퇴보가 리플레이 게이트에서 반려되고, 심어둔 강등이 후보를 철회하고, 승인된 승격이 `company.yaml`에 반영됨. 남은 것: M5 뒤 실제 모델로 같은 것 |
 | M7 | 강화와 확장 | 세션용 별도 OS 사용자나 컨테이너(R5), 같은 계약 뒤의 엔진 추가, 지연이 문제될 때만 Rust 훅 | 샌드박스 없이도 세션이 회사 레포에 쓰지 못함, 세 번째 엔진이 보완책 테스트를 통과하고 티켓 하나를 끝까지 처리 |
 
-M5에는 실제 프로젝트가 필요합니다. 지금의 주력 프로젝트가 자연스러운 후보입니다.
+`holdco pilot baseline`으로 회사 시간대에서 끝난 최근 14일의 활동을 확인합니다. 과거 등급이나 감사 표본 구성을 이 수치만으로 증명할 수 없습니다.
+
+[운영자 안내](../operator-guide.md#2주-실측-m5)에 따라 활성 T3 프로젝트 하나를 14일간 관측합니다. 두 주 모두 실제 표본 감사와 결정 대기 시간 중앙값·완료 티켓당 요청 수를 확인하고 중단과 사고를 기록합니다. `complete`는 관측 자료가 갖춰졌는지 나타냅니다. 매주 설정한 표본 수와 전원 일치, 완료당 전체 요청과 승인 외 요청의 동시 감소, 결정 대기 시간 중앙값 유지 또는 단축, 미결·만료·사고·복구 신호 없음까지 충족하면 `operator_review`입니다. 변경은 운영자가 결정합니다. 모의 시험은 측정 기능을 검증하는 용도입니다.
 
 ### 테스트 전략
 

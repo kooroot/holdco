@@ -3,23 +3,34 @@
  * (approve, resume, promote, rollback, unblock) refuse to run without an interactive terminal
  * (D29): an agent's shell has none, and the sandbox already denies it the state database.
  */
+import { Database } from "bun:sqlite"
+import { claim, supervisorPid } from "../store/ownership.ts"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
-import { assignmentFor, authMode, CompanyConfig, durationMs, EXECUTOR_STOP_GRACE_DEFAULT, type EngineId, ENGINE_IDS, ROLE_KINDS, type RoleKind, type Tier, budgetMode } from "../config/company.ts"
-import { CODEX_MIN_CLIENT, codexClientGap, defaultRoles, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, MODEL_MODES, type ModelMode, parseAssignment, PRICES_CHECKED_ON, withTablePrice } from "../config/models.ts"
+import { assignmentFor, authMode, CompanyConfig, durationMs, EXECUTOR_STOP_GRACE_DEFAULT, type EngineId, ENGINE_IDS, ROLE_KINDS, type RoleKind, budgetMode } from "../config/company.ts"
+import { agyModels, CODEX_MIN_CLIENT, codexClientGap, codexModels, defaultRoles, discoverAgyModels, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, MODEL_MODES, type ModelMode, parseAssignment, PRICES_CHECKED_ON, readCodexCachedModels, withTablePrice } from "../config/models.ts"
 import { checkLatest, ClientError, clientState, CLIENT_PACKAGE, readLatest, revertClient, updateClient, updateFor } from "../engine/client.ts"
 import type { Engine } from "../engine/types.ts"
+import { isDeepStrictEqual } from "node:util"
+import { assertSettled, commitOperatorFile, revision, SaveError } from "../config/commit.ts"
 import { renderCompanyYaml } from "../scaffold/scaffold.ts"
 import { END_KINDS, END_STATES, type Hold, LinkError, statementHash, Store, type Ticket } from "../store/store.ts"
-import { clear, raise, readControl } from "../supervisor/control.ts"
+import { clear, raise, activeControl } from "../supervisor/control.ts"
 import { renderDigest } from "../supervisor/digest.ts"
-import { undoAction } from "../supervisor/executors.ts"
+import { decideInbox, reconcilePayments, rollback } from "../supervisor/decisions.ts"
+import { deliveredDocument, documentIndex } from "../supervisor/documents.ts"
+import { receiptSummary } from "../supervisor/receipts.ts"
 import { liveNotifier } from "../supervisor/notify.ts"
-import { latestReleaseTag } from "../supervisor/org.ts"
+import { nextFocus, pendingRound, swarmEnabled, swarmLines, swarmReport } from "../supervisor/swarm.ts"
+import { Org, latestReleaseTag } from "../supervisor/org.ts"
 import { Supervisor } from "../supervisor/supervisor.ts"
+import { monthStart } from "../policy/envelopes.ts"
+import { openSmoke } from "../supervisor/smoke.ts"
+import { baseline, pilotNote, pilotReport, startPilot } from "../supervisor/pilot.ts"
+import { auditRound, finishAudit, grade, handoffEvent, promote } from "../supervisor/audit.ts"
 import { activeDecisions, ingestObservation, recordDecision, revokeDecision } from "../supervisor/feedback.ts"
 import { dashboardToken, startDashboard } from "../dashboard/server.ts"
 import { discoverChatId, TelegramBridge, telegramConfig } from "../supervisor/telegram.ts"
@@ -41,16 +52,42 @@ export interface Args {
 const loadConfig = (dir: string): CompanyConfig => {
   const file = NodePath.join(dir, "company.yaml")
   if (!existsSync(file)) throw new OperatorError(`${file} not found; run this inside a company created by create-holdco`)
-  const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all", onExcessProperty: "error" })(Bun.YAML.parse(readFileSync(file, "utf8")))
+  assertSettled(dir)
+  const config = parseConfig(readFileSync(file, "utf8"))
+  assertSettled(dir)
+  return config
+}
+
+const parseConfig = (source: string): CompanyConfig => {
+  const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all", onExcessProperty: "error" })(Bun.YAML.parse(source))
   if (Exit.isFailure(exit)) throw new OperatorError(`company.yaml is invalid:\n${String(exit.cause)}`)
   return exit.value
 }
 
-const saveConfig = (dir: string, config: CompanyConfig, message: string) => {
-  const preset = /preset: ([a-z-]+)/.exec(readFileSync(NodePath.join(dir, "company.yaml"), "utf8"))?.[1] ?? "custom"
-  writeFileSync(NodePath.join(dir, "company.yaml"), renderCompanyYaml(config, preset))
-  spawnSync("git", ["add", "company.yaml"], { cwd: dir })
-  spawnSync("git", ["commit", "-qm", message], { cwd: dir })
+const claimSupervisor = (dir: string) => {
+  if (!existsSync(NodePath.join(dir, "company.yaml"))) throw new OperatorError("run this inside a company created by create-holdco")
+  return claim(dir, "supervisor")
+}
+
+const preflight = async (dir: string) => {
+  const file = NodePath.join(dir, "company.yaml")
+  assertSettled(dir)
+  const before = readFileSync(file, "utf8")
+  const doctor = spawnSync(process.execPath, [NodePath.join(import.meta.dir, "..", "cli.ts"), "doctor", "--dir", dir], { stdio: "inherit" })
+  if (doctor.status !== 0) throw new OperatorError("doctor failed; fix it before starting")
+  const config = parseConfig(before)
+  const engines = await loadEngines(config, dir)
+  // Adapter imports can take long enough for a project pause to land during startup.
+  if (readFileSync(file, "utf8") !== before) throw new OperatorError("company.yaml changed during startup. Start again with the new configuration.")
+  assertSettled(dir)
+  return { config, engines }
+}
+
+const saveConfig = (dir: string, next: CompanyConfig, message: string, base: CompanyConfig, tx?: string) => {
+  const source = readFileSync(NodePath.join(dir, "company.yaml"), "utf8")
+  if (!isDeepStrictEqual(parseConfig(source), base)) throw new SaveError("company.yaml changed. Reload before saving.")
+  const preset = /preset: ([a-z-]+)/.exec(source)?.[1] ?? "custom"
+  return commitOperatorFile(dir, "company.yaml", revision(source), renderCompanyYaml(next, preset), message, tx)
 }
 
 const requireTty = (what: string) => {
@@ -124,29 +161,23 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       return true
     }
     case "supervise": {
-      const config = loadConfig(dir)
-      const lock = NodePath.join(dir, ".holdco", "supervisor.pid")
-      if (existsSync(lock)) {
-        const pid = Number(readFileSync(lock, "utf8"))
-        if (pid && spawnSync("kill", ["-0", String(pid)]).status === 0) throw new OperatorError(`a supervisor is already running (pid ${pid})`)
-      }
-      const doctor = spawnSync(process.execPath, [NodePath.join(import.meta.dir, "..", "cli.ts"), "doctor", "--dir", dir], { stdio: "inherit" })
-      if (doctor.status !== 0) throw new OperatorError("doctor failed; not starting")
-      const engines = await loadEngines(config, dir)
+      using _owner = claimSupervisor(dir)
+      const { config, engines } = await preflight(dir)
+      const pidFile = NodePath.join(dir, ".holdco", "supervisor.pid")
       const sup = new Supervisor({ companyRoot: dir, config, engines, notifier: liveNotifier(config), port: Number(process.env["HOLDCO_TOOLS_PORT"] ?? 0) })
-      writeFileSync(lock, String(process.pid), { mode: 0o600 })
       // Under launchd (HOLDCO_CAFFEINATE=1) the Mac is kept awake for as long as this process lives: caffeinate -w exits with us,
       // and we stay the job's main process so SIGTERM reaches stop() below.
       if (process.env["HOLDCO_CAFFEINATE"] === "1" && process.platform === "darwin") Bun.spawn(["caffeinate", "-s", "-w", String(process.pid)], { stdio: ["ignore", "ignore", "ignore"] })
       await sup.boot()
       sup.start()
-      const dash = startDashboard({ root: dir, config: () => loadConfig(dir), store: sup.store, now: () => Date.now(), supervisor: sup, saveConfig: (c, m) => saveConfig(dir, c, m) }, Number(process.env["HOLDCO_DASHBOARD_PORT"] ?? args.flag("dashboard-port") ?? config.runtime.dashboard_port ?? 7117), (l) => console.log(l))
+      const dash = startDashboard({ root: dir, config: () => loadConfig(dir), store: sup.store, now: () => Date.now(), supervisor: sup, saveConfig: saveConfig.bind(null, dir) }, Number(process.env["HOLDCO_DASHBOARD_PORT"] ?? args.flag("dashboard-port") ?? config.runtime.dashboard_port ?? 7117), (l) => console.log(l))
       const tg = telegramConfig(config, process.env)
-      const bridge = tg ? new TelegramBridge({ ctx: { root: dir, config: () => loadConfig(dir), store: sup.store, now: () => Date.now(), supervisor: sup, saveConfig: (c, m) => saveConfig(dir, c, m) }, token: tg.token, chatId: tg.chatId, log: (l) => console.error(l) }) : undefined
+      const bridge = tg ? new TelegramBridge({ ctx: { root: dir, config: () => loadConfig(dir), store: sup.store, now: () => Date.now(), supervisor: sup, saveConfig: saveConfig.bind(null, dir) }, token: tg.token, chatId: tg.chatId, log: (l) => console.error(l) }) : undefined
       if (bridge) {
         void bridge.start()
         setInterval(() => void bridge.announce(), 15_000)
       }
+      writeFileSync(pidFile, String(process.pid), { mode: 0o600 })
       console.log(`supervising ${config.company.name}; tick ${config.runtime.tick}; tools on 127.0.0.1:${sup.tools.port}\ndashboard: ${dash.url}${bridge ? "\ntelegram: listening for the Operator's commands" : ""}`)
       const stop = async () => {
         console.log("stopping…")
@@ -154,7 +185,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         dash.close()
         await sup.stop()
         try {
-          unlinkSync(lock)
+          unlinkSync(pidFile)
         } catch {}
         process.exit(0)
       }
@@ -164,63 +195,42 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       return true
     }
     case "smoke": {
-      // One real ticket, end to end, with a hard per-session cap: the first thing to run on a machine with a model.
-      const config = loadConfig(dir)
-      const cap = Math.min(config.budget.session_max_usd, Number(args.flag("cap") ?? 1))
-      const minutes = Number(args.flag("minutes") ?? 20)
-      const lock = NodePath.join(dir, ".holdco", "supervisor.pid")
-      if (existsSync(lock) && spawnSync("kill", ["-0", readFileSync(lock, "utf8").trim()]).status === 0) throw new OperatorError("stop the running supervisor first (holdco smoke runs its own)")
-      const doctor = spawnSync(process.execPath, [NodePath.join(import.meta.dir, "..", "cli.ts"), "doctor", "--dir", dir], { stdio: "inherit" })
-      if (doctor.status !== 0) throw new OperatorError("doctor failed; fix it before the smoke test")
+      const requested = Number(args.has("cap") ? args.flag("cap") : 1)
+      const minutes = Number(args.has("minutes") ? args.flag("minutes") : 20)
+      if (!Number.isFinite(requested) || requested <= 0) throw new OperatorError("--cap must be a positive finite dollar amount")
+      if (!Number.isFinite(minutes * 60_000) || minutes <= 0) throw new OperatorError("--minutes must be a positive finite duration")
+      using _owner = claimSupervisor(dir)
+      const { config, engines } = await preflight(dir)
+      const cap = Math.min(config.budget.session_max_usd, requested)
       const project = config.projects[0]
       if (!project) throw new OperatorError("register a project first: holdco project add <path>")
-      const smokeConfig: CompanyConfig = { ...config, budget: { ...config.budget, session_max_usd: cap }, runtime: { ...config.runtime, tick: "10s" } }
-      const engines = await loadEngines(smokeConfig, dir)
+      const smokeConfig: CompanyConfig = { ...config, budget: { ...config.budget, session_max_usd: cap } }
       const store = Store.open(dir)
-      const sent: Array<string> = []
-      const sup = new Supervisor({ companyRoot: dir, config: smokeConfig, engines, store, notifier: { send: async (sev, text) => { sent.push(`${sev}: ${text}`); console.log(`  [${sev}] ${text}`) }, heartbeat: async () => {} } })
-      const t = store.createTicket({
-        department: "engineering", project: project.id, state: "triaged", action: "code.branch", priority: 1, opened_by: "operator", now,
-        title: "Smoke test: one file on a branch",
-        goal: `Create docs/holdco/engineering/smoke.md containing exactly the line "holdco smoke ok" and commit it on the ticket branch. Nothing else.`,
-        why: "The Operator is checking that sessions, tools, Verification and the kernel work together on this machine.",
-        done_criteria: ["docs/holdco/engineering/smoke.md exists on the branch", "its content is the single line: holdco smoke ok", "no other file changed"],
-      })
-      const sessionsExpected = 2 + (config.modules.executive !== "none" ? 1 : 0)
+      const sup = new Supervisor({ companyRoot: dir, config: smokeConfig, engines, store, notifier: { send: async (sev, text) => console.log(`  [${sev}] ${text}`), heartbeat: async () => {} } })
+      const t = openSmoke(store, project.id, now)
       const kernelDir = NodePath.resolve(import.meta.dir, "..", "..")
       const commit = spawnSync("git", ["rev-parse", "--short", "HEAD"], { cwd: kernelDir, encoding: "utf8" }).stdout.trim()
       const kernelVersion = (JSON.parse(readFileSync(NodePath.join(kernelDir, "package.json"), "utf8")) as { version: string }).version
       console.log(`\nsmoke: kernel ${kernelVersion}${commit ? ` @ ${commit}` : ""} from ${kernelDir}`)
       console.log(`       ticket ${t.id} on project '${project.id}' (code.branch, T0 → done without a merge)`)
-      console.log(`       cap $${cap.toFixed(2)} per session, about ${sessionsExpected} sessions (senior, Verification${config.modules.executive !== "none" ? ", the CEO cycle" : ""}) → at most $${(cap * (sessionsExpected + 2)).toFixed(2)}; giving up after ${minutes} min\n`)
-      writeFileSync(lock, String(process.pid), { mode: 0o600 })
-      await sup.boot()
-      const deadline = Date.now() + minutes * 60_000
-      let final: Ticket | undefined
+      console.log(`       senior + Verification, one session each. Requested budget $${cap.toFixed(2)} per session, deadline ${minutes} min.`)
       try {
-        while (Date.now() < deadline) {
-          await sup.tick()
-          final = store.ticket(t.id)
-          if (final && ["done", "declined", "rolled_back", "blocked"].includes(final.state)) break
-          await Bun.sleep(10_000)
-        }
-        await sup.drain()
+        await sup.runSmoke(t, minutes * 60_000)
       } finally {
         await sup.stop()
-        try { unlinkSync(lock) } catch {}
       }
-      final = store.ticket(t.id)
+      const final = store.ticket(t.id)
       console.log(`\n── ${t.id}: ${final?.state ?? "?"} ──`)
+      if (final?.branch) console.log(`branch: ${final.branch}`)
       for (const e of store.events(t.id)) console.log(`  ${new Date(e.at).toISOString().slice(11, 19)}  ${e.from_state ?? "·"} → ${e.to_state}  (${e.actor}) ${e.note ?? ""}`)
       console.log("\nsessions:")
-      for (const s of store.allSessionsSince(now)) {
+      const sessions = store.sessionsForTicket(t.id)
+      for (const s of sessions) {
         const rep = s.report ? (JSON.parse(s.report) as Record<string, unknown>) : undefined
         const note = rep?.["error"] ? `\n      error: ${String(rep["error"]).trim().split("\n").join("\n             ").slice(0, 1200)}` : rep ? "" : "  no structured report"
         console.log(`  ${s.role.padEnd(22)} ${s.engine}:${s.model.padEnd(14)} ${String(s.status ?? "running").padEnd(9)} turns ${String(s.turns).padStart(3)}  $${s.cost_usd.toFixed(3)} (${s.cost_source ?? "?"})${note}`)
       }
-      console.log(`\nspend: $${store.spentAll(now).toFixed(3)}`)
-      const inbox = store.inboxOpen()
-      if (inbox.length) console.log(`inbox: ${inbox.map((i) => `#${i.id} ${i.kind}`).join(", ")}`)
+      console.log(`\nspend: $${sessions.reduce((sum, s) => sum + s.cost_usd, 0).toFixed(3)}`)
       const ok = final?.state === "done"
       console.log(ok ? "\nsmoke: ok — the company works on this machine. Next: holdco service install, then open real tickets." : "\nsmoke: not done — read the events above; session reports are in .holdco/sessions/<id>/")
       store.close()
@@ -230,7 +240,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
     case "dashboard": {
       // Standalone: works while the supervisor runs in another process (shared SQLite) or not at all.
       const store = Store.open(dir)
-      const dash = startDashboard({ root: dir, config: () => loadConfig(dir), store, now: () => Date.now(), saveConfig: (c, m) => saveConfig(dir, c, m) }, Number(args.flag("port") ?? 7118), (l) => console.log(l))
+      const dash = startDashboard({ root: dir, config: () => loadConfig(dir), store, now: () => Date.now(), saveConfig: saveConfig.bind(null, dir) }, Number(args.flag("port") ?? 7118), (l) => console.log(l))
       console.log(`dashboard: ${dash.url}\n(the link carries your Operator token; on a server, forward the port over SSH: ssh -L ${dash.port}:127.0.0.1:${dash.port} <host>)`)
       if (args.has("open")) spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [dash.url], { stdio: "ignore" })
       await new Promise(() => {})
@@ -249,8 +259,8 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         const channels = config.alerts.channels.some((c) => c.type === "telegram")
           ? config.alerts.channels.map((c) => (c.type === "telegram" ? { ...c, chat_id: found.chatId } : c))
           : [{ type: "telegram" as const, bot_token_env: tokenEnv, chat_id: found.chatId }, ...config.alerts.channels]
-        saveConfig(dir, { ...config, alerts: { ...config.alerts, channels } }, `telegram: paired with chat ${found.chatId}`)
-        const bridge = new TelegramBridge({ ctx: { root: dir, config: () => loadConfig(dir), store: Store.open(dir), now: () => Date.now(), saveConfig: (c, m) => saveConfig(dir, c, m) }, token, chatId: found.chatId })
+        saveConfig(dir, { ...config, alerts: { ...config.alerts, channels } }, `telegram: paired with chat ${found.chatId}`, config)
+        const bridge = new TelegramBridge({ ctx: { root: dir, config: () => loadConfig(dir), store: Store.open(dir), now: () => Date.now(), saveConfig: saveConfig.bind(null, dir) }, token, chatId: found.chatId })
         await bridge.send(config.company.language === "ko" ? `${config.company.name}와 짝을 맺었습니다. 명령은 /help; 결정은 버튼과 함께 여기로 옵니다.` : `Paired with ${config.company.name}. Send /help for commands; decisions arrive here with buttons.`)
         console.log(`paired with ${found.name} (chat ${found.chatId}); company.yaml committed. The supervisor serves Telegram from now on.`)
         return true
@@ -258,7 +268,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       const tg = telegramConfig(config, process.env)
       if (!tg) throw new OperatorError("no Telegram channel with a chat_id; run holdco telegram setup")
       const store = Store.open(dir)
-      const bridge = new TelegramBridge({ ctx: { root: dir, config: () => loadConfig(dir), store, now: () => Date.now(), saveConfig: (c, m) => saveConfig(dir, c, m) }, token: tg.token, chatId: tg.chatId, log: (l) => console.error(l) })
+      const bridge = new TelegramBridge({ ctx: { root: dir, config: () => loadConfig(dir), store, now: () => Date.now(), saveConfig: saveConfig.bind(null, dir) }, token: tg.token, chatId: tg.chatId, log: (l) => console.error(l) })
       setInterval(() => void bridge.announce(), 15_000)
       console.log("telegram bridge running (no supervisor in this process); Ctrl-C to stop")
       await bridge.start()
@@ -284,7 +294,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       let any = false
       for (const [id, engine] of engines) {
         if (!engine.quota) continue
-        if (authMode(config.engines[id]) === "api_key") { console.log(`${id}: API key — no plan windows (rate limits are the provider's)`); continue }
+        if (authMode(config.engines[id], id) === "api_key") { console.log(`${id}: API key — no plan windows (rate limits are the provider's)`); continue }
         try {
           const q = await engine.quota(process.env)
           if (!q) { console.log(`${id}: no subscription login found on this host`); continue }
@@ -315,14 +325,19 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
     case "status": {
       const config = loadConfig(dir)
       const store = Store.open(dir)
-      const lock = NodePath.join(dir, ".holdco", "supervisor.pid")
-      const pid = existsSync(lock) ? Number(readFileSync(lock, "utf8")) : 0
-      const alive = pid > 0 && spawnSync("kill", ["-0", String(pid)]).status === 0
-      console.log(`${config.company.name} · release ${latestReleaseTag(dir)} · supervisor ${alive ? `running (pid ${pid})` : "not running"}`)
-      const inter = readControl(dir)
+      const pid = supervisorPid(dir)
+      console.log(`${config.company.name} · release ${latestReleaseTag(dir)} · supervisor ${pid ? `running (pid ${pid})` : "not running"}`)
+      const inter = activeControl(dir)
       console.log(`interrupts: ${inter.length ? inter.map((i) => `${i.level}:${i.target} (${i.reason ?? ""})`).join(", ") : "none"}`)
-      const monthAgo = now - 30 * 86_400_000
-      console.log(`spend (30d): $${store.spentAll(monthAgo).toFixed(2)}${budgetMode(config) === "advisory" ? " (API-rate equivalent; the plan limits are the cap)" : ` of $${config.budget.monthly_usd}`} — ${store.spentByDepartment(monthAgo).map((d) => `${d.department} $${d.usd.toFixed(2)}`).join(", ") || "nothing"}`)
+      const month = monthStart(config, now)
+      console.log(`spend (month): $${store.spentAll(month).toFixed(2)}${budgetMode(config) === "advisory" ? " (API-rate equivalent; the plan limits are the cap)" : ` of $${config.budget.monthly_usd}`} — ${store.spentByDepartment(month).map((d) => `${d.department} $${d.usd.toFixed(2)}`).join(", ") || "nothing"}`)
+      console.log(budgetMode(config) === "metered"
+        ? "Sessions, chat and translation reserve funds before starting. Reported charges can exceed reservations."
+        : "Monthly model costs are for comparison. Subscription quotas control new calls.")
+      console.log(`Translation used $${store.translationSpend(now - 86_400_000).toFixed(2)} of the $1 threshold in the last 24h.`)
+      if (config.engines.claude) console.log("Claude receives a per-call SDK budget. Set hard spending limits with the provider.")
+      if (config.engines.codex) console.log("Codex costs are estimated from reported usage after a turn. Set hard spending limits with the provider.")
+      if (config.engines.agy) console.log("Antigravity (agy) runs on your subscription quota (`holdco quota` / `agy usage`).")
       for (const id of Object.keys(config.engines) as Array<EngineId>) { const q = readQuota(store, id); if (q) { const v = quotaVerdict(q, quotaPolicy(config), now); console.log(`limits: ${renderQuota(q, now)}${v.kind === "ok" ? "" : ` — ${v.reason}`}`) } }
       for (const id of Object.keys(config.engines) as Array<EngineId>) { const b = readBreaker(store, id); if (tripped(b)) console.log(`waiting: ${renderBreaker(b, now)} (holdco engines resume ${id} tries at once)`) } // D98
       const open = store.openSessions()
@@ -425,19 +440,20 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           const item = store.inboxItem(id)
           if (!item || item.status !== "open") throw new OperatorError(`inbox #${id} is not open`)
           const note = args.flag("note") ?? `${sub} by the Operator`
-          // D85: an unknown outcome is decided and its ticket settled together, never re-run
-          if (store.isUnknownOutcomeItem(item)) {
-            let state: string
-            try { state = store.decideUnknownOutcome(id, sub === "approve" ? "approved" : "rejected", note, now) } catch (e) { throw new OperatorError(e instanceof Error ? e.message : String(e)) }
-            console.log(`#${id} ${sub}d${item.ticket_id ? `; ${item.ticket_id} is now ${state}` : ""}`)
-            return true
-          }
-          if (!store.inboxDecide(id, sub === "approve" ? "approved" : "rejected", note, now)) throw new OperatorError(`inbox #${id} was decided by someone else`)
-          const t = item.ticket_id ? store.ticket(item.ticket_id) : undefined
-          if (t && (item.kind === "triage" || item.kind === "blocked")) store.transition(t.id, sub === "approve" ? "triaged" : "declined", "operator", note, now, sub === "approve" ? {} : { end_kind: t.end_kind ?? "rejected" })
-          if (item.kind === "graduation" && sub === "approve") await runOperator("promote", { ...args, positional: ["promote", String(item.payload["action"])] }, dir)
-          console.log(`#${id} ${sub}d${t ? `; ${t.id} is now ${store.ticket(t.id)?.state}` : ""}${["t3", "t2_objection", "manual_action", "canary_sample"].includes(item.kind) ? " (the supervisor acts on the next tick)" : ""}`)
-        } else throw new OperatorError("usage: holdco inbox [list] | approve <id> [--note n] | reject <id> [--note n]")
+          // Rejecting a failed postcheck can run the recorded undo, just like holdco rollback.
+          if (sub === "reject" && item.kind === "recovery" && !store.isUnknownOutcomeItem(item)) requireTty("recovery rollback")
+          const ctx = { root: dir, store, config: () => loadConfig(dir), saveConfig: saveConfig.bind(null, dir) }
+          const decision = sub === "approve" ? "approved" : "rejected"
+          try {
+            const receiptId = args.flag("receipt")
+            const usd = args.flag("usd")
+            if ((args.has("receipt") || args.has("usd")) && (!receiptId || !usd?.trim())) throw new OperatorError("a manual USD payment needs --receipt <id> --usd <amount>")
+            const result = await decideInbox(ctx, id, decision, note, now, receiptId ? { id: receiptId, amount_usd: Number(usd) } : undefined)
+            const details = result ? `. ${String(item.payload["action"])}: ${result.from} → ${result.to}`
+              : item.ticket_id ? `; ${item.ticket_id} is now ${store.ticket(item.ticket_id)?.state}` : ""
+            console.log(`#${id} ${decision}${details}${["t3", "t2_objection", "manual_action", "canary_sample"].includes(item.kind) ? " (the supervisor acts on the next tick)" : ""}`)
+          } catch (e) { throw new OperatorError(e instanceof Error ? e.message : String(e)) }
+        } else throw new OperatorError("usage: holdco inbox [list] | approve <id> [--note n] [--receipt id --usd amount] | reject <id> [--note n]")
       } finally {
         store.close()
       }
@@ -460,32 +476,72 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       console.log(`${level} on ${target} cleared`)
       return true
     }
+    case "pilot": {
+      if (sub === "baseline") {
+        const config = loadConfig(dir)
+        if (!Store.exists(dir)) throw new OperatorError("no company database to measure")
+        // macOS needs to attach the WAL even after a clean shutdown removed the companion files.
+        // Do not initialize or upgrade the store while reading historical observations.
+        using db = new Database(NodePath.join(dir, ".holdco", "state.db"), { readwrite: true, create: false })
+        db.exec("PRAGMA query_only=ON")
+        console.log(JSON.stringify(baseline(db, config, now), null, 2))
+        return true
+      }
+      const project = args.positional[2]
+      if (!project || !["start", "report", "incident", "recovery", "review"].includes(sub ?? "")) {
+        throw new OperatorError("usage: holdco pilot baseline | start|report <project> [--json] | incident|recovery|review <project> --note <text>")
+      }
+      const config = loadConfig(dir)
+      const store = Store.open(dir)
+      try {
+        if (sub === "start") startPilot(store, config, project, now)
+        if (sub === "incident" || sub === "recovery" || sub === "review") pilotNote(store, project, sub, args.flag("note") ?? "", now)
+        const r = pilotReport(store, project, now)
+        if (args.has("json")) console.log(JSON.stringify(r, null, 2))
+        else {
+          console.log(`${r.project} · ${r.started} – ${r.ends} · ${r.complete ? "measured" : "incomplete"} · ${r.recommendation}`)
+          for (const w of r.weeks) {
+            const agreement = w.agreement === null ? "—" : `${(w.agreement * 100).toFixed(1)}%`
+            const median = w.median_ms === null ? "—" : `${Math.round(w.median_ms / 1000)}s`
+            console.log(`Week ${w.week} · ${w.days}/7 active days · ${w.audits} audits · ${w.graded}/${r.weekly_target} graded · ${agreement} agreement`)
+            console.log(`  ${w.session_tickets} tickets with successful sessions · ${w.completed} completed · ${w.declined} declined`)
+            console.log(`  completed without intervention ${w.autonomous} · approval only ${w.approval_only} · assisted ${w.assisted}`)
+            console.log(`  inbox ${w.inbox} · approval ${w.approvals} · manual ${w.manual} · other ${w.other} · per completion ${w.requests_per_completion?.toFixed(2) ?? "—"} (${w.extra_per_completion?.toFixed(2) ?? "—"} excluding approvals)`)
+            console.log(`  ${median} median wait · ${w.decided} decided · ${w.open_at_close} open at close · ${w.expired} expired`)
+            console.log(`  model ledger USD ${w.model_usd.toFixed(2)} · USD ${w.usd_per_completion?.toFixed(2) ?? "—"}/completion · ${w.outcomes.length} tickets with follow-up measurements`)
+            console.log(`  recoveries ${w.recoveries.length} · rollbacks ${w.rollbacks.length} · incidents ${w.incidents.length} · unresolved actions ${w.unresolved.length}`)
+          }
+          for (const n of r.notes) console.log(`${new Date(n.at).toISOString()} ${n.kind} · ${n.note}`)
+          for (const reason of r.reasons) console.log(`- ${reason}`)
+        }
+      } catch (e) { throw new OperatorError(e instanceof Error ? e.message : String(e)) }
+      finally { store.close() }
+      return true
+    }
     case "audit": {
       const config = loadConfig(dir)
       const store = Store.open(dir)
       try {
         if (sub === undefined || sub === "sample") {
-          const labeled = store.labeledTicketIds()
-          const since = now - 14 * 86_400_000
-          const cands = store.allTickets().filter((t) => t.updated_at >= since && store.verdictFor(t.id) && !labeled.has(t.id))
-          const low = cands.filter((t) => store.verdictFor(t.id)?.confidence === "low")
-          const sample = [...low, ...cands.filter((t) => !low.includes(t))].slice(0, config.policy.audit.weekly_sample)
-          console.log(`blind sample (${sample.length} of ${config.policy.audit.weekly_sample}); grade each with: holdco audit grade <id> approve|reject [--note n]; then: holdco audit done`)
-          for (const t of sample) console.log(`  ${t.id} [${t.department}] ${t.title} — branch ${t.branch ?? "-"} — Verification said: ${store.verdictFor(t.id)?.verdict} (${store.verdictFor(t.id)?.confidence})`)
+          const { due, graded, remaining } = auditRound(store, config, now)
+          if (!due) console.log("This week's audit is complete.")
+          else console.log(`Blind sample · ${graded} of ${graded + remaining.length} graded. Use holdco audit grade <id> approve|reject [--note n], then holdco audit done.`)
+          for (const t of remaining) {
+            const note = handoffEvent(store, t.id)?.note
+            const subject = store.subject(t.id)
+            const compare = subject?.commit_sha ? `git diff ${subject.base_sha}...${subject.commit_sha}` : `branch ${t.branch ?? "-"}`
+            console.log(`  ${t.id} [${t.department}] ${t.title} — ${compare}\n    ${t.goal}\n    ${t.done_criteria.join("\n    ")}${note ? `\n    ${note}` : ""}`)
+          }
         } else if (sub === "grade") {
           const id = args.positional[2] ?? ""
           const mine = args.positional[3]
-          const t = store.ticket(id)
-          const v = store.verdictFor(id)
-          if (!t || !v) throw new OperatorError("ticket or verdict not found")
           if (mine !== "approve" && mine !== "reject") throw new OperatorError("grade is approve or reject")
-          const note = args.flag("note")
-          store.addLabel({ ticket_id: id, action: t.action, at: now, agreement: v.verdict === mine, operator_verdict: mine, ...(note ? { note } : {}) })
-          console.log(`${id}: you ${mine}, Verification ${v.verdict} → ${v.verdict === mine ? "agree" : "DISAGREE"}`)
+          const result = grade(store, config, now, id, mine, args.flag("note"))
+          console.log(`${id}: you ${mine}, Verification ${result.judge} → ${result.agreement ? "agree" : "DISAGREE"}`)
         } else if (sub === "done") {
-          store.recordAudit(now, config.policy.audit.weekly_sample)
+          const n = finishAudit(store, config, now)
           const l = store.labels()
-          console.log(`audit recorded; ${l.length} labels total, agreement ${l.length ? (l.filter((x) => x.agreement === 1).length / l.length).toFixed(2) : "n/a"}`)
+          console.log(`audit recorded (${n} graded this week) · ${l.length} labels total, agreement ${l.length ? (l.filter((x) => x.agreement === 1).length / l.length).toFixed(2) : "n/a"}`)
         } else throw new OperatorError("usage: holdco audit [sample] | grade <id> approve|reject [--note n] | done")
       } finally {
         store.close()
@@ -495,7 +551,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
     case "digest": {
       const config = loadConfig(dir)
       const store = Store.open(dir)
-      console.log(renderDigest(config, store, now, latestReleaseTag(dir), readControl(dir)))
+      console.log(renderDigest(config, store, now, latestReleaseTag(dir), activeControl(dir)))
       store.close()
       return true
     }
@@ -503,37 +559,99 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       const config = loadConfig(dir)
       const store = Store.open(dir)
       const sup = new Supervisor({ companyRoot: dir, config, engines: new Map(), store, notifier: { send: async (_s, t) => console.log(t), heartbeat: async () => {} }, log: () => {} })
-      const rc = store.candidate()
-      if (sub === "withdraw") {
-        if (!rc) {
-          await sup.stop()
-          throw new OperatorError("no candidate release to withdraw")
+      try {
+        const rc = store.candidate()
+        if (sub === "withdraw") {
+          if (!rc) throw new OperatorError("no candidate release to withdraw")
+          if (!sup.withdraw(args.flag("note") ?? "withdrawn by the Operator", now)) throw new OperatorError("withdrawal pending. Check the organization working tree.")
+          console.log(`${rc.tag} withdrawn. The organization is back on the current release.`)
+          return true
         }
-        sup.withdraw(args.flag("note") ?? "withdrawn by the Operator", now)
-        await sup.stop()
-        console.log(`${rc.tag} withdrawn; main reverted to the current release`)
+        const tag = sup.release(args.flag("note") ?? (rc ? `promoted ${rc.tag} by the Operator` : "manual release by the Operator"), now)
+        if (!tag) throw new OperatorError("release refused. Check interrupts, pending replay or withdrawal, and Git.")
         return true
-      }
-      const tag = sup.release(args.flag("note") ?? (rc ? `promoted ${rc.tag} by the Operator` : "manual release by the Operator"), now)
-      await sup.stop()
-      if (!tag) throw new OperatorError("release failed")
-      return true
+      } finally { await sup.stop(); store.close() }
     }
     case "promote": {
       requireTty("promote")
       const config = loadConfig(dir)
       const action = sub ?? (() => { throw new OperatorError("usage: holdco promote <action>") })()
-      const order: ReadonlyArray<Tier> = ["T0", "T1", "T2", "T3"]
-      const a = config.actions.find((x) => x.id === action)
-      if (!a) throw new OperatorError(`unknown action '${action}'`)
-      if (a.graduation === "never") throw new OperatorError(`${action} is marked graduation: never`)
-      const to = order[Math.max(0, order.indexOf(a.tier) - 1)] as Tier
-      const next: CompanyConfig = { ...config, actions: config.actions.map((x) => (x.id === action ? { ...x, tier: to } : x)) }
-      saveConfig(dir, next, `promote ${action} ${a.tier} → ${to}`)
       const store = Store.open(dir)
-      store.undemote(action)
-      store.close()
-      console.log(`${action}: ${a.tier} → ${to} (company.yaml committed; the supervisor reloads it on the next tick)`)
+      try {
+        const { from, to, restored } = promote(dir, store, config, now, action, saveConfig.bind(null, dir))
+        console.log(`${action}: ${from} → ${to} (${restored ? "demotion lifted" : "company.yaml committed, the supervisor reloads it on the next tick"})`)
+      } finally { store.close() }
+      return true
+    }
+    case "swarm": {
+      const id = sub === undefined ? undefined : Number(sub)
+      if (id !== undefined && (!Number.isSafeInteger(id) || id <= 0)) throw new OperatorError("expected a positive swarm ID")
+      const config = loadConfig(dir)
+      const store = Store.open(dir)
+      const safe = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
+      try {
+        const rounds = swarmReport(store, now, id)
+        if (id !== undefined) {
+          const r = rounds[0]
+          if (!r) throw new OperatorError(`unknown swarm #${id}`)
+          if (args.has("json")) console.log(JSON.stringify(r, null, 2))
+          else {
+            console.log(`#${id} ${r.baselineOnly ? "baseline study" : r.kind} · ${r.scope} · USD ${r.cost.toFixed(3)} / ${r.budget.toFixed(3)}`)
+            for (const l of r.lanes) console.log(`  ${l.lane}  ${l.status} · ${l.attempts} attempts`)
+            for (const p of r.proposals) console.log(`  ${p.lane}  ${safe(p.title)} (${p.evidence.join(", ")})\n     ${safe(p.hypothesis)}\n     ${safe(p.intervention)}\n     Test  ${safe(p.test)}\n     Measure  ${safe(p.measure)}\n     Stop  ${safe(p.stop)}`)
+            console.log(`${r.decision ?? "investigating"}  ${safe(r.reason ?? "")} · ${r.ticket_id ?? "—"} ${r.ticket_state ?? ""}`)
+            if (r.follow_up && r.outcome.status !== "stopped") {
+              const f = r.follow_up
+              console.log(`  Check  ${f.after_hours}h after delivery${f.due_at === null ? "" : " · due " + new Date(f.due_at).toISOString()}${f.checked_at === null ? "" : " · checked " + new Date(f.checked_at).toISOString() + " (" + f.result + ")"}`)
+            }
+            console.log(JSON.stringify(r.outcome))
+          }
+          return true
+        }
+        const enabled = swarmEnabled(config)
+        const holds = activeControl(dir).map((i) => `${i.level}/${i.target}`)
+        if (store.candidate()) holds.push("canary")
+        const active = pendingRound(store)?.id ?? null
+        const org = Org.load(dir)
+        const signals = (["improvement", "growth"] as const).flatMap((kind) => {
+          const f = nextFocus(store, config, org, kind, now)
+          return f ? [{ kind, baselineOnly: f.kind === "growth" && f.baselineOnly, scope: f.scope, evidence: f.evidence.map((e) => e.id) }] : []
+        })
+        if (args.has("json")) console.log(JSON.stringify({ enabled, active, holds, signals, rounds }, null, 2))
+        else {
+          console.log(`Swarm · ${!enabled ? "disabled" : active ? "active #" + active : "idle"}${holds.length ? " · held by " + holds.join(", ") : ""}`)
+          for (const f of signals) console.log(`  signal · ${f.baselineOnly ? "baseline study" : f.kind} · ${f.scope} · ${f.evidence.length} sources`)
+          for (const line of swarmLines(store, now)) console.log(safe(line))
+          if (!rounds.length) console.log("No investigations yet. Analysis requires repeated defects or an unserved strategic milestone and spare capacity.")
+        }
+      } finally { store.close() }
+      return true
+    }
+    case "documents": {
+      const store = Store.open(dir)
+      try {
+        const result = sub ? deliveredDocument(store, sub) : documentIndex(store)
+        if (!result) throw new OperatorError(`no active internal document for ${sub}`)
+        if (args.has("json")) console.log(JSON.stringify(result, null, 2))
+        else if (Array.isArray(result)) {
+          for (const row of result) console.log(`${row.ticket_id}  ${row.path}`)
+          if (!result.length) console.log("no internal documents")
+        } else console.log(result.body.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""))
+      } finally { store.close() }
+      return true
+    }
+    case "receipts":
+    case "reconcile": {
+      const id = sub === undefined ? undefined : Number(sub)
+      if (id !== undefined && (!Number.isSafeInteger(id) || id <= 0)) throw new OperatorError("expected a positive action-log ID")
+      const store = Store.open(dir)
+      try {
+        const warnings = cmd === "reconcile" ? await reconcilePayments(dir, store, process.env, Date.now, id) : []
+        const rows = receiptSummary(store).filter((r) => id === undefined || r.log_id === id)
+        if (!rows.length) console.log("no payment records")
+        for (const row of rows) console.log(`#${row.log_id} ${row.kind}  ${row.provider_id ?? "unconfirmed"}  USD ${row.actual_usd ?? "?"} / ${row.max_usd ?? "?"}${row.issue ? "  " + row.issue : ""}`)
+        if (warnings.length) throw new OperatorError(warnings.join("\n"))
+      } finally { store.close() }
       return true
     }
     case "rollback": {
@@ -541,20 +659,10 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       const id = Number(sub)
       const store = Store.open(dir)
       try {
-        const log = store.actionLog(id)
-        if (!log) throw new OperatorError(`action-log ${id} not found`)
-        if (log.rolled_back) throw new OperatorError("already rolled back")
-        const undo = JSON.parse(log.undo) as Record<string, unknown>
-        const r = undoAction(undo, process.env)
-        if (!r.ok) throw new OperatorError(`rollback failed: ${r.error}`)
-        store.markRolledBack(id)
-        if (log.ticket_id) {
-          const t = store.ticket(log.ticket_id)
-          if (t?.state === "done") store.transition(t.id, "rolled_back", "operator", args.flag("note") ?? "rolled back by the Operator", now)
-          store.demote(log.action, "Operator rollback", now)
-          store.createTicket({ department: t?.department ?? "engineering", title: `Follow up rollback of ${log.ticket_id}`, goal: `Understand why ${log.ticket_id} had to be rolled back and fix it`, why: args.flag("note") ?? "Operator rollback", done_criteria: ["root cause written in the ticket", "fix verified"], opened_by: "operator", project: t?.project ?? null, state: "triaged", now })
-        }
-        console.log(`rolled back action ${id} (${log.action}); ${log.action} demoted one tier; follow-up ticket opened`)
+        const action = await rollback({ root: dir, store }, id, args.flag("note") ?? "rolled back by the Operator", now)
+        console.log(`rolled back action ${id} (${action})`)
+      } catch (e) {
+        throw new OperatorError(e instanceof Error ? e.message : String(e))
       } finally {
         store.close()
       }
@@ -582,15 +690,14 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           const cur = config.projects.find((x) => x.id === id)
           if (!cur) throw new OperatorError(`usage: holdco project ${sub} <id> (${config.projects.map((x) => x.id).join(", ")})`)
           const { paused: _p, ...rest } = cur
-          saveConfig(dir, { ...config, projects: config.projects.map((x) => (x.id === id ? (sub === "pause" ? { ...rest, paused: true } : rest) : x)) }, `project ${sub} ${id}`)
+          saveConfig(dir, { ...config, projects: config.projects.map((x) => (x.id === id ? (sub === "pause" ? { ...rest, paused: true } : rest) : x)) }, `project ${sub} ${id}`, config)
           console.log(sub === "pause" ? `${id} is paused: what is running finishes, nothing new starts there` : `${id} resumed`)
           return true
         }
         if (sub === undefined || sub === "list") {
           if (!config.projects.length) { console.log("no projects registered: holdco project add <path>"); return true }
           const store = Store.open(dir)
-          const since = new Date(); since.setUTCDate(1); since.setUTCHours(0, 0, 0, 0)
-          const spent = Object.fromEntries(store.spentByProject(since.getTime()).map((r) => [r.project ?? "", r.usd]))
+          const spent = Object.fromEntries(store.spentByProject(monthStart(config, now)).map((r) => [r.project ?? "", r.usd]))
           const advisory = budgetMode(config) === "advisory"
           const spentTotal = Object.values(spent).reduce((a, b) => a + b, 0)
           console.log(`id               class        share   ${advisory ? "spent · actual share " : "spent / cap (month) "}  open  path  ·  verify  ·  min tier`)
@@ -609,7 +716,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         if (sub === "verify") {
           const id = args.positional[2] ?? (() => { throw new OperatorError("usage: holdco project verify <id> [command…]   (no command clears it)") })()
           const argv = parseVerify(args.positional.slice(3).join(" ")) ?? []
-          saveConfig(dir, setProject(config, id, { verify: argv }), `project ${id}: verify ${argv.length ? renderVerify(argv) : "cleared"}`)
+          saveConfig(dir, setProject(config, id, { verify: argv }), `project ${id}: verify ${argv.length ? renderVerify(argv) : "cleared"}`, config)
           console.log(argv.length ? `${id}: Verification runs \`${renderVerify(argv)}\` before every judge; a failure rejects the ticket` : `${id}: verify command cleared`)
           return true
         }
@@ -618,7 +725,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           const id = args.positional[2] ?? (() => { throw new OperatorError("usage: holdco project check <id> <name> [command…]   (no command removes it)") })()
           const name = args.positional[3] ?? (() => { throw new OperatorError("usage: holdco project check <id> <name> [command…]   (no command removes it)") })()
           const argv = parseVerify(args.positional.slice(4).join(" ")) ?? []
-          saveConfig(dir, setProject(config, id, { check: { name, argv } }), `project ${id}: check ${name} ${argv.length ? renderVerify(argv) : "removed"}`)
+          saveConfig(dir, setProject(config, id, { check: { name, argv } }), `project ${id}: check ${name} ${argv.length ? renderVerify(argv) : "removed"}`, config)
           console.log(argv.length ? `${id}: check '${name}' runs \`${renderVerify(argv)}\` for every ticket that requires it; a failure rejects the ticket` : `${id}: check '${name}' removed`)
           return true
         }
@@ -626,7 +733,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           // D90: the paths that define how the project is checked
           const id = args.positional[2] ?? (() => { throw new OperatorError("usage: holdco project checker <id> [glob…]   (no glob clears it)") })()
           const globs = args.positional.slice(3).flatMap((g) => g.split(",")).map((g) => g.trim()).filter(Boolean)
-          saveConfig(dir, setProject(config, id, { checker: globs }), `project ${id}: checker ${globs.join(", ") || "cleared"}`)
+          saveConfig(dir, setProject(config, id, { checker: globs }), `project ${id}: checker ${globs.join(", ") || "cleared"}`, config)
           console.log(globs.length ? `${id}: a branch that changes ${globs.join(", ")} is checked with the default branch's version of them, and its merge needs your approval` : `${id}: checker paths cleared`)
           return true
         }
@@ -634,7 +741,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           const path = args.positional[2] ?? (() => { throw new OperatorError("path is required") })()
           const verify = args.flag("verify")
           const r = addProject(dir, config, { path, ...(args.flag("id") ? { id: args.flag("id") as string } : {}), ...(classArg(args.flag("class")) ? { class: classArg(args.flag("class")) as ProjectClass } : {}), ...(shareArg(args.flag("share")) !== undefined ? { share: shareArg(args.flag("share")) as number } : {}), ...(parseVerify(verify ?? "") ? { verify: parseVerify(verify ?? "") as Array<string> } : {}), ...(args.flag("kill") ? { kill_criteria: args.flag("kill") as string } : {}), ...(args.has("create") ? { create: true } : {}) })
-          saveConfig(dir, r.config, `project add ${r.project.id}`)
+          saveConfig(dir, r.config, `project add ${r.project.id}`, config)
           if (r.created) console.log(r.created)
           console.log(`project ${r.project.id} registered at ${r.project.path} (${r.project.class}, ${pct(r.project.share)} of effort${r.project.verify ? `, verify: ${renderVerify(r.project.verify)}` : ""})`)
           return true
@@ -650,7 +757,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           const patch = { ...(mergeMode !== undefined ? { merge: mergeMode as "local" | "github" } : {}), ...(minTier !== undefined ? { min_tier: minTier === "none" ? null : (minTier as "T0" | "T1" | "T2" | "T3") } : {}), ...(shareArg(args.flag("share")) !== undefined ? { share: shareArg(args.flag("share")) as number } : {}), ...(classArg(args.flag("class")) ? { class: classArg(args.flag("class")) as ProjectClass } : {}), ...(verify !== undefined ? { verify: verify === "none" ? [] : (parseVerify(verify) ?? []) } : {}), ...(kill !== undefined ? { kill_criteria: kill === "none" ? null : kill } : {}) }
           if (!Object.keys(patch).length) throw new OperatorError(usage)
           const next = setProject(config, id, patch)
-          saveConfig(dir, next, `project set ${id}`)
+          saveConfig(dir, next, `project set ${id}`, config)
           const pr = next.projects.find((x) => x.id === id) as CompanyConfig["projects"][number]
           console.log(`${pr.id}: ${pr.class}, ${pct(pr.share)} of effort${pr.verify ? `, verify: ${renderVerify(pr.verify)}` : ""}${pr.min_tier ? `, every action at least ${pr.min_tier}` : ""}`)
           return true
@@ -658,10 +765,10 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         if (sub === "remove") {
           const id = args.positional[2] ?? (() => { throw new OperatorError(usage) })()
           const store = Store.open(dir)
-          const r = removeProject(config, store, id, { force: args.has("force") })
-          store.close()
-          saveConfig(dir, r.config, `project remove ${id}`)
-          console.log(`project ${id} removed${r.declined.length ? `; declined ${r.declined.join(", ")}` : ""} (its repository is untouched)`)
+          try {
+            const declined = removeProject(config, store, id, { force: args.has("force"), saveConfig: saveConfig.bind(null, dir) })
+            console.log(`project ${id} removed${declined.length ? `; declined ${declined.join(", ")}` : ""} (its repository is untouched)`)
+          } finally { store.close() }
           return true
         }
         throw new OperatorError(usage)
@@ -682,7 +789,15 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         for (const [dept, a] of Object.entries(config.roles.by_department ?? {})) console.log(`${`senior@${dept}`.padEnd(15)} ${formatAssignment(a)}`)
         console.log("\ndefaults per engine (slot → model):")
         for (const id of ENGINE_IDS) console.log(`  ${id.padEnd(7)} ${Object.entries(MODEL_DEFAULTS[id]).map(([slot, a]) => `${slot}=${a.model}${a.effort ? `/${a.effort}` : ""}`).join("  ")}`)
-        console.log("\nchange: holdco models set <role|senior@dept> <engine:model[:effort]>   ·   holdco models preset claude|codex|dual   (roles = models)")
+        if (config.engines.codex) {
+          const liveCodex = codexModels(config.engines.codex.prices, readCodexCachedModels(process.env))
+          console.log(`\ncodex models available: ${liveCodex.join(", ")}`)
+        }
+        if (config.engines.agy) {
+          const liveAgy = agyModels(discoverAgyModels(process.env), Object.keys(config.engines.agy.prices ?? {}))
+          console.log(`\nagy models available (subscription): ${liveAgy.join(", ")}`)
+        }
+        console.log(`\nchange: holdco models set <role|senior@dept> <engine:model[:effort]>   ·   holdco models preset ${MODEL_MODES.join("|")}   ·   holdco engines enable <claude|codex|agy>`)
       } else if (sub === "prices") {
         console.log(`Codex list prices known to this kernel (USD per million tokens, checked ${PRICES_CHECKED_ON}):`)
         const client = clientState(dir, "codex").version
@@ -707,17 +822,19 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         // a model the installed Codex client is too old for is refused; --force is for a client the kernel could not read
         const gap = a.engine === "codex" && !args.has("force") ? codexClientGap(a.model, clientState(dir, "codex").version) : undefined
         if (gap !== undefined) throw new OperatorError(`${gap}\n(--force assigns it anyway)`)
-        const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines: withTablePrice(config.engines, a) })
+        const discoveredCodex = a.engine === "codex" ? readCodexCachedModels(process.env) : []
+        const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines: withTablePrice(config.engines, a, discoveredCodex) })
         if (Exit.isFailure(exit)) throw new OperatorError(`refused:\n${String(exit.cause)}`)
-        saveConfig(dir, exit.value, `roles: ${target} → ${value}`)
+        saveConfig(dir, exit.value, `roles: ${target} → ${value}`, config)
         console.log(`${target} → ${value} (company.yaml committed; applies to sessions started from the next tick)`)
       } else if (sub === "preset") {
         const mode = args.positional[2] as ModelMode
         if (!MODEL_MODES.includes(mode)) throw new OperatorError(`usage: holdco roles preset ${MODEL_MODES.join("|")}`)
         const roles = { ...defaultRoles(mode, { coo: config.modules.executive === "ceo+coo", improvement: config.modules.improvement.enabled, juniors: config.modules.juniors.enabled }), ...(config.roles.by_department ? { by_department: config.roles.by_department } : {}) }
-        // The Codex engine is added when the mode needs it: the ChatGPT login when one exists on this
-        // machine (no key to manage), else an API key. Example prices for the models the defaults introduce.
-        const needsCodex = mode !== "claude"
+        const needsClaude = mode === "claude" || mode === "dual" || mode === "all"
+        const needsCodex = mode === "codex" || mode === "dual" || mode === "all"
+        const needsAgy = mode === "agy" || mode === "all"
+        const claude = config.engines.claude ?? (needsClaude ? { auth: "subscription" as const, auth_env: "ANTHROPIC_API_KEY" } : undefined)
         const codexHome = process.env["CODEX_HOME"] ?? NodePath.join(process.env["HOME"] ?? "", ".codex")
         const codexLoggedIn = existsSync(NodePath.join(codexHome, "auth.json"))
         // An existing codex entry on api_key with no key in the environment but a ChatGPT login present
@@ -727,25 +844,30 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
           : needsCodex
             ? { auth: (codexLoggedIn || !process.env["OPENAI_API_KEY"] ? "subscription" : "api_key") as "subscription" | "api_key", auth_env: "OPENAI_API_KEY", prices: {} as Record<string, { input_per_mtok: number; cached_input_per_mtok: number; output_per_mtok: number }> }
             : undefined
+        const agy = config.engines.agy ?? (needsAgy ? { auth: "subscription" as const } : undefined)
+        if (claude && !config.engines.claude) console.log("engines.claude added: Claude subscription (`claude login`)")
         if (codex && !config.engines.codex) console.log(`engines.codex added: ${codex.auth === "subscription" ? "ChatGPT login (codex login; auth.json is copied into each session)" : "API key from OPENAI_API_KEY"}`)
         else if (codex && config.engines.codex && codex.auth !== config.engines.codex.auth) console.log("engines.codex: auth → subscription (ChatGPT login found, no OPENAI_API_KEY)")
+        if (agy && !config.engines.agy) console.log("engines.agy added: Antigravity CLI subscription (`agy login`; models read from `agy models`)")
         if (codex) {
           const used = Object.entries(roles).filter(([k]) => k !== "by_department").map(([, a]) => a as { engine: string; model: string })
           for (const a of used) {
             if (a.engine === "codex" && codex.prices[a.model] === undefined && a.model in EXAMPLE_PRICES) codex.prices[a.model] = EXAMPLE_PRICES[a.model as keyof typeof EXAMPLE_PRICES]
           }
         }
-        // An engine no role uses is dropped: doctor would otherwise demand its key for nothing.
-        const engines: Record<string, unknown> = { ...config.engines, ...(codex ? { codex } : {}) }
-        const usedEngines = new Set(Object.entries(roles).flatMap(([k, a]) => (k === "by_department" ? Object.values(a as Record<string, { engine: string }>) : [a as { engine: string }])).map((a) => a.engine))
-        for (const id of Object.keys(engines)) if (!usedEngines.has(id)) { delete engines[id]; console.log(`engines.${id} removed: no role uses it`) }
+        // An engine no role uses is dropped (except in `all` mode, which intentionally keeps all three available).
+        const engines: Record<string, unknown> = { ...config.engines, ...(claude ? { claude } : {}), ...(codex ? { codex } : {}), ...(agy ? { agy } : {}) }
+        if (mode !== "all") {
+          const usedEngines = new Set(Object.entries(roles).flatMap(([k, a]) => (k === "by_department" ? Object.values(a as Record<string, { engine: string }>) : [a as { engine: string }])).map((a) => a.engine))
+          for (const id of Object.keys(engines)) if (!usedEngines.has(id)) { delete engines[id]; console.log(`engines.${id} removed: no role uses it`) }
+        }
         const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines })
         if (Exit.isFailure(exit)) throw new OperatorError(`the ${mode} defaults do not fit this company (is the engine configured under engines?):\n${String(exit.cause)}`)
-        saveConfig(dir, exit.value, `roles: ${mode} defaults`)
+        saveConfig(dir, exit.value, `roles: ${mode} defaults`, config)
         ensureEngineDeps(dir, exit.value)
         for (const kind of ROLE_KINDS) if (exit.value.roles[kind]) console.log(`${kind.padEnd(15)} ${formatAssignment(assignmentFor(exit.value, kind))}`)
         if (needsCodex && !codexLoggedIn && codex?.auth === "subscription") console.log("note: no ~/.codex/auth.json yet — run `codex login`, then holdco doctor")
-      } else throw new OperatorError("usage: holdco models [show] | set <role|senior@dept> <engine:model[:effort]> | preset claude|codex|dual   | prices   (holdco roles is the same command)")
+      } else throw new OperatorError(`usage: holdco models [show] | set <role|senior@dept> <engine:model[:effort]> | preset ${MODEL_MODES.join("|")} | prices   (holdco roles is the same command)`)
       return true
     }
     case "engines": {
@@ -772,7 +894,24 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         try { for (const id of ids) { const b = readBreaker(store, id); if (tripped(b)) console.log(`waiting: ${renderBreaker(b, now)} — holdco engines resume ${id} tries at once`) } } finally { store.close() }
       }
       if (sub === undefined || sub === "show") show()
-      else if (sub === "check") show(await checkLatest(dir, ids, now))
+      else if (sub === "enable") {
+        const raw = args.positional[2]
+        if (!raw || !(ENGINE_IDS as ReadonlyArray<string>).includes(raw)) throw new OperatorError(`usage: holdco engines enable <${ENGINE_IDS.join("|")}>`)
+        const id = raw as EngineId
+        if (config.engines[id]) { console.log(`engines.${id} is already configured`); return true }
+        const codexHome = process.env["CODEX_HOME"] ?? NodePath.join(process.env["HOME"] ?? "", ".codex")
+        const codexLoggedIn = existsSync(NodePath.join(codexHome, "auth.json"))
+        const entry = id === "agy"
+          ? { auth: "subscription" as const }
+          : id === "claude"
+            ? { auth: "subscription" as const, auth_env: "ANTHROPIC_API_KEY" }
+            : { auth: (codexLoggedIn || !process.env["OPENAI_API_KEY"] ? "subscription" : "api_key") as "subscription" | "api_key", auth_env: "OPENAI_API_KEY", prices: { ...EXAMPLE_PRICES } }
+        const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, engines: { ...config.engines, [id]: entry } })
+        if (Exit.isFailure(exit)) throw new OperatorError(`refused:\n${String(exit.cause)}`)
+        saveConfig(dir, exit.value, `engines: enable ${id}`, config)
+        ensureEngineDeps(dir, exit.value)
+        console.log(`engines.${id} enabled (${entry.auth}); assign roles with \`holdco models set <role> ${id}:<model>\``)
+      } else if (sub === "check") show(await checkLatest(dir, ids, now))
       else if (sub === "update") {
         const to = args.flag("to")
         const targets = pick(args.positional[2])
@@ -791,12 +930,12 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
         if (failed) throw new OperatorError("not every engine was updated (see above)")
       } else if (sub === "revert") {
         const id = args.positional[2]
-        if (id === undefined) throw new OperatorError("usage: holdco engines revert <claude|codex>")
+        if (id === undefined) throw new OperatorError(`usage: holdco engines revert <${ENGINE_IDS.join("|")}>`)
         try { console.log(revertClient(dir, pick(id)[0] as EngineId).note) } catch (e) { throw e instanceof ClientError ? new OperatorError(e.message) : e }
       } else if (sub === "resume") {
         // D98: what stopped the engine is fixed (logged in again, credit added): do not wait out the rest
         const id = args.positional[2]
-        if (id === undefined) throw new OperatorError("usage: holdco engines resume <claude|codex>")
+        if (id === undefined) throw new OperatorError(`usage: holdco engines resume <${ENGINE_IDS.join("|")}>`)
         const engine = pick(id)[0] as EngineId
         const store = Store.open(dir)
         try {
@@ -807,7 +946,7 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       } else if (sub === "verify") {
         // the adapter's probe on the client this company runs; one line per check, exit 1 when any fails
         const id = pick(args.positional[2])[0] as EngineId
-        if (args.positional[2] === undefined) throw new OperatorError("usage: holdco engines verify <claude|codex>")
+        if (args.positional[2] === undefined) throw new OperatorError(`usage: holdco engines verify <${ENGINE_IDS.join("|")}>`)
         const engine = (await loadEngines(config, dir)).get(id) as Engine
         const c = engine.client?.()
         console.log(`${id}: ${c ? `${c.package} ${c.version ?? "?"} (${c.from})` : "client unknown"}`)
@@ -839,10 +978,9 @@ export const runOperator = async (cmd: string, args: Args, dir: string): Promise
       const logFile = NodePath.join(dir, ".holdco", "supervisor.log")
       const home = process.env["HOME"] ?? dir
       const path = process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin" // the Operator's PATH: bun, claude, codex, gh live there
-      const pidAlive = () => { const lock = NodePath.join(dir, ".holdco", "supervisor.pid"); const pid = existsSync(lock) ? Number(readFileSync(lock, "utf8")) : 0; return pid > 0 && spawnSync("kill", ["-0", String(pid)]).status === 0 ? pid : 0 }
       const dashboardUrl = `http://127.0.0.1:${process.env["HOLDCO_DASHBOARD_PORT"] ?? config.runtime.dashboard_port ?? 7117}/?t=${dashboardToken(dir)}`
-      const status = () => { const pid = pidAlive(); console.log(`${config.company.name}: supervisor ${pid ? `running (pid ${pid})` : "not running"}\ndashboard: ${dashboardUrl}\nlog: ${logFile}`); return pid }
-      const waitUp = async () => { for (let i = 0; i < 120; i++) { if (pidAlive()) return true; await Bun.sleep(500) } return false } // doctor (sandbox probes, logins, usage endpoints) runs before the pid is written
+      const status = () => { const pid = supervisorPid(dir); console.log(`${config.company.name}: supervisor ${pid ? `running (pid ${pid})` : "not running"}\ndashboard: ${dashboardUrl}\nlog: ${logFile}`); return pid }
+      const waitUp = async () => { for (let i = 0; i < 120; i++) { if (supervisorPid(dir)) return true; await Bun.sleep(500) } return false } // doctor (sandbox probes, logins, usage endpoints) runs before the pid is written
       const run = (cmd: string, args: Array<string>) => spawnSync(cmd, args, { stdio: "pipe", encoding: "utf8" })
       // D85: the service manager must give a stopping supervisor the executor grace period (plus a minute) before it kills anything
       const stopSeconds = Math.ceil(durationMs(config.runtime.executor_stop_grace ?? EXECUTOR_STOP_GRACE_DEFAULT) / 1000) + 60

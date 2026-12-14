@@ -41,7 +41,7 @@ export type Review = typeof Review.Type
 /** Triage — the CEO's answer per `new` ticket. */
 export const Triage = Schema.Struct({
   ticket: Text(1),
-  decision: Schema.Literals(["triage", "decline", "unblock", "rescope"]),
+  decision: Schema.Literals(["triage", "decline", "rescope"]),
   department: Schema.optionalKey(Text(1)),
   action: Schema.optionalKey(Text(1)),
   priority: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 }))),

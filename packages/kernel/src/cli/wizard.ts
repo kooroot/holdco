@@ -20,7 +20,7 @@ export interface WizardAnswers {
   /** D70: the projects the company works on, with the Operator's allocation; shares sum to at most 1. */
   readonly projects: ReadonlyArray<WizardProject>
   readonly preset: string
-  readonly models: "claude" | "codex" | "dual"
+  readonly models: "claude" | "codex" | "agy" | "dual" | "all"
   readonly mission: string
   readonly timezone: string
   /** Language of Telegram messages and other text the kernel writes to the Operator. */
@@ -110,14 +110,15 @@ const insideGitRepo = (dir: string): boolean => {
 
 const codexLoggedIn = () => existsSync(join(process.env["CODEX_HOME"] ?? join(homedir(), ".codex"), "auth.json"))
 const claudeInstalled = () => has("claude") || existsSync(join(homedir(), ".claude", "local", "claude")) || existsSync(join(homedir(), ".local", "bin", "claude")) // the alias install puts it outside PATH
+const agyInstalled = () => has("agy") || existsSync(join(homedir(), ".local", "bin", "agy"))
 
-const bail = (v: unknown): never => { p.cancel("Nothing was created."); process.exit(1) }
-const ask = async <T>(v: Promise<T | symbol>): Promise<T> => { const r = await v; if (p.isCancel(r)) bail(r); return r as T }
+const bail = (): never => { p.cancel("Nothing was created."); process.exit(1) }
+const ask = async <T>(v: Promise<T | symbol>): Promise<T> => { const r = await v; if (p.isCancel(r)) bail(); return r as T }
 
 export const runWizard = async (checkoutPackages: string | undefined): Promise<WizardAnswers> => {
   p.intro("Holdco — a new company")
   const repos = nearbyRepos(checkoutPackages ? dirname(checkoutPackages) : "")
-  const claude = claudeInstalled(), codex = codexLoggedIn()
+  const claude = claudeInstalled(), codex = codexLoggedIn(), agy = agyInstalled()
 
   // Default: next to the checkout (a company inside the Holdco repository would nest two git repositories).
   const insideCheckout = checkoutPackages !== undefined && (process.cwd() + "/").startsWith(dirname(checkoutPackages) + "/")
@@ -158,7 +159,7 @@ export const runWizard = async (checkoutPackages: string | undefined): Promise<W
     paths.push({ path: join(dirname(dir), name), create: true })
   }
   const ids = paths.map((x) => projectIdFor(x.path))
-  if (new Set(ids).size !== ids.length) { p.log.error(`two repositories would get the same project id (${ids.join(", ")}); rename one or register it later with --id`); bail(undefined) }
+  if (new Set(ids).size !== ids.length) { p.log.error(`two repositories would get the same project id (${ids.join(", ")}); rename one or register it later with --id`); bail() }
 
   const details: Array<{ verify: Array<string> | undefined; cls: WizardProject["class"]; merge: "local" | "github" }> = []
   for (const x of paths) {
@@ -221,9 +222,11 @@ export const runWizard = async (checkoutPackages: string | undefined): Promise<W
   })) as "supervised" | "autonomous"
   const models = await ask(p.select({
     message: "Models",
-    initialValue: codex && claude ? "dual" : codex ? "codex" : "claude",
+    initialValue: claude && codex && agy ? "all" : codex && claude ? "dual" : agy ? "agy" : codex ? "codex" : "claude",
     options: [
+      { value: "all", label: "Claude + Codex + Antigravity (all subscriptions)", hint: "all three engines configured; pick any model per role" },
       { value: "dual", label: "Claude + Codex (independent judge)", hint: `Verification never shares an engine with the producer${codex ? "" : " — needs `codex login` first"}` },
+      { value: "agy", label: "Antigravity CLI (agy) only", hint: agy ? "your Google Antigravity subscription (`agy models`)" : "agy CLI not found on PATH" },
       { value: "claude", label: "Claude only", hint: claude ? "your Claude Code login" : "claude CLI not found on PATH" },
       { value: "codex", label: "Codex only", hint: codex ? "your ChatGPT login" : "no ~/.codex/auth.json yet" },
     ],
@@ -267,7 +270,7 @@ export const runWizard = async (checkoutPackages: string | undefined): Promise<W
 /** D72: the plans' rate-limit windows as the engines read them, one line per engine; empty when nothing is readable. */
 const currentLimits = async (checkoutPackages: string | undefined, models: WizardAnswers["models"]): Promise<Array<string>> => {
   const out: Array<string> = []
-  for (const id of models === "dual" ? ["claude", "codex"] : [models]) {
+  for (const id of models === "all" ? ["claude", "codex", "agy"] : models === "dual" ? ["claude", "codex"] : [models]) {
     try {
       const path = checkoutPackages ? join(checkoutPackages, `engine-${id}`, "src", "index.ts") : Bun.resolveSync(`@holdco/engine-${id}`, process.cwd())
       const mod = (await import(path)) as { quota?: (env: Record<string, string | undefined>) => Promise<{ plan: string | null; windows: ReadonlyArray<{ label: string; usedPct: number; resetsAt: number | null }> } | undefined> }
@@ -288,7 +291,7 @@ export const setFirstObjective = (dir: string, objective: string) => {
   const file = join(dir, "governance", "strategy.md")
   const text = readFileSync(file, "utf8")
   const [goal, target] = objective.split(/\s+[—–-]{1,2}\s+/, 2)
-  const row = `| 1 | ${goal?.trim() ?? objective} | ${target?.trim() ?? "(measurable target: fill in)"} | first objective |`
+  const row = `| 1 | ${goal?.trim() ?? objective} | ${target?.trim() ?? ""} | first objective |`
   writeFileSync(file, text.replace(/\| 1 \| \(example\)[^\n]*/, row).replace(/<!-- Operator: replace the example row[^\n]*\n/, ""))
 }
 
@@ -350,7 +353,7 @@ const build = async (a: WizardAnswers, checkoutPackages: string | undefined, tar
     s.stop(label)
     return res.stdout
   }
-  if (checkoutPackages) for (const pkg of ["kernel", "engine-claude", "engine-codex"]) spawnSync("bun", ["link"], { cwd: resolve(checkoutPackages, pkg), stdio: "pipe" })
+  if (checkoutPackages) for (const pkg of ["kernel", "engine-claude", "engine-codex", "engine-agy"]) spawnSync("bun", ["link"], { cwd: resolve(checkoutPackages, pkg), stdio: "pipe" })
   step("Installing dependencies", "bun", ["install"])
   step("Building the guard", "bunx", ["holdco", "build-hook"])
   step(`Models: ${a.models}`, "bunx", ["holdco", "models", "preset", a.models])
@@ -378,7 +381,7 @@ const build = async (a: WizardAnswers, checkoutPackages: string | undefined, tar
   if (doc.status !== 0) p.log.warn((doc.stdout + doc.stderr).split("\n").filter((l) => l.startsWith("FAIL")).join("\n"))
 
   const where = relative(process.cwd(), target).startsWith("..") ? target : relative(process.cwd(), target)
-  p.note([`cd ${where}`, "bunx holdco smoke --cap 1       # one real ticket, ≤ $1 per session", "bunx holdco service install     # 24/7 in the background; prints the dashboard link", "bunx holdco supervise           # …or in this terminal"].join("\n"), "Next")
+  p.note([`cd ${where}`, "bunx holdco smoke --cap 1       # diagnostic branch, requesting $1 per session", "bunx holdco service install     # 24/7 in the background; prints the dashboard link", "bunx holdco supervise           # …or in this terminal"].join("\n"), "Next")
   p.outro(doc.status === 0 ? "Ready." : "Fix what doctor lists, then run the commands above.")
   return r
 }

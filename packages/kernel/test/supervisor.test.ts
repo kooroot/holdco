@@ -3,18 +3,17 @@
  * junior) → ready_for_verification → verified → awaiting_approval → inbox → done (merged),
  * plus crashes, interrupts, rejections and budget exhaustion. No model, real git, real MCP.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
+import { fixture } from "./fixture.ts"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
 import { Schema } from "effect"
-import { CompanyConfig } from "../src/config/company.ts"
-import { scaffold } from "../src/scaffold/scaffold.ts"
 import { renderCompanyYaml } from "../src/scaffold/scaffold.ts"
 import { statementHash, Store } from "../src/store/store.ts"
 import { STEER_HEADING, STEER_NOTICE, Supervisor } from "../src/supervisor/supervisor.ts"
 import { raise, readControl, clear } from "../src/supervisor/control.ts"
+import { openSmoke } from "../src/supervisor/smoke.ts"
 import { DEFAULT_SCRIPTS, FakeEngine, type Script } from "./fake-engine.ts"
 import { decideSandbox } from "../src/supervisor/sandbox.ts"
 import { hashText } from "../src/supervisor/i18n.ts"
@@ -22,60 +21,92 @@ import { projectProgress } from "../src/supervisor/roadmap.ts"
 import { budgetMode } from "../src/config/company.ts"
 import { ingestObservation, recordDecision } from "../src/supervisor/feedback.ts"
 
+// Each case builds a real company with multiple Git repositories and starts child processes.
+setDefaultTimeout(30_000)
+
 const base = mkdtempSync(NodePath.join(tmpdir(), "holdco-sup-"))
 afterAll(() => rmSync(base, { recursive: true, force: true }))
 
-const git = (cwd: string, ...args: Array<string>) => {
-  const r = spawnSync("git", args, { cwd, encoding: "utf8" })
-  if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`)
-  return r.stdout.trim()
-}
+const { company, git, makeSupervisor, cycle } = fixture(base)
 
-/** A company (solo-dev preset, project `app`) and a project repo with one commit on main. */
-const company = (name: string, patch: (c: Record<string, unknown>) => void = () => {}, preset = "solo-dev") => {
-  const dir = NodePath.join(base, name)
-  const app = NodePath.join(dir, "..", `${name}-app`)
-  mkdirSync(app, { recursive: true })
-  git(app, "init", "-q", "-b", "main")
-  git(app, "config", "user.email", "t@t")
-  git(app, "config", "user.name", "t")
-  writeFileSync(NodePath.join(app, "README.md"), "# app\n")
-  git(app, "add", "-A")
-  git(app, "commit", "-qm", "init")
-  const r = scaffold({ dir, preset, github: "tester", kernelVersion: "0.0.0-test" })
-  const raw = Bun.YAML.parse(readFileSync(NodePath.join(dir, "company.yaml"), "utf8")) as Record<string, unknown>
-  ;(raw["projects"] as Array<Record<string, unknown>>)[0] = { id: "app", path: `../${name}-app`, class: "core", share: 1, locked: ["AGENTS.md", ".github/**"] }
-  ;(raw["runtime"] as Record<string, unknown>)["max_attempts"] = 2
-  ;(raw["runtime"] as Record<string, unknown>)["session_timeout"] = "10m"
-  ;(raw["policy"] as Record<string, Record<string, unknown>>)["inbox"] = { batch_at: "09:00", timeout: "48h" }
-  ;((raw["policy"] as Record<string, Record<string, unknown>>)["executive"] as Record<string, unknown>)["ceo_cycle"] = "2m"
-  patch(raw)
-  const config = Schema.decodeUnknownSync(CompanyConfig)(raw)
-  writeFileSync(NodePath.join(dir, "company.yaml"), renderCompanyYaml(config, preset))
-  git(dir, "config", "user.email", "t@t")
-  git(dir, "config", "user.name", "t")
-  git(dir, "commit", "-qam", "register project")
-  mkdirSync(NodePath.join(dir, ".claude", "hooks"), { recursive: true })
-  writeFileSync(NodePath.join(dir, ".claude", "hooks", "pre-tool-use"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
-  return { dir, app, config, modules: r.modules }
-}
+describe("isolated smoke (D103)", () => {
+  test("an interrupted diagnostic never becomes work at boot and an L5 starts no probe", async () => {
+    const c = company("smoke-boot")
+    const clock = { now: Date.now() }
+    const engine = new FakeEngine()
+    const { store, sup } = makeSupervisor(c, engine, clock)
+    try {
+      const prior = openSmoke(store, "app", clock.now)
+      store.transition(prior.id, "in_progress", "kernel", "starting", clock.now)
+      store.transition(prior.id, "ready_for_verification", "senior", "ready", clock.now)
+      await sup.boot()
+      expect(store.ticket(prior.id)?.state).toBe("declined")
+      raise(c.dir, "L5", "*", "test", clock.now)
+      const stopped = openSmoke(store, "app", clock.now)
+      await sup.runSmoke(stopped, 1000)
+      expect(store.ticket(stopped.id)?.state).toBe("declined")
+      expect(engine.runs).toHaveLength(0)
+      expect(store.actionsSince(0)).toHaveLength(0)
+    } finally { await sup.stop() }
+  })
 
-const makeSupervisor = (c: ReturnType<typeof company>, engine: FakeEngine, clock: { now: number }, second?: FakeEngine) => {
-  const store = new Store(":memory:")
-  const sent: Array<string> = []
-  const engines = new Map<"claude" | "codex", FakeEngine>([["claude", engine]])
-  if (second) engines.set("codex", second)
-  const sup = new Supervisor({ companyRoot: c.dir, config: c.config, engines, store, now: () => clock.now, notifier: { send: async (s, t) => void sent.push(`${s}: ${t}`), heartbeat: async () => {} }, env: { PATH: process.env["PATH"], HOME: base, ANTHROPIC_API_KEY: "x", OPENAI_API_KEY: "y", SECRET_THING_TOKEN: "z", LANG: "C.UTF-8" }, log: () => {} })
-  return { sup, store, sent }
-}
+  test("smoke never makes the first commit or stages existing files", async () => {
+    const c = company("smoke-unborn")
+    git(c.app, "checkout", "-q", "--orphan", "first")
+    writeFileSync(NodePath.join(c.app, "draft.txt"), "not ready")
+    const before = git(c.app, "status", "--porcelain")
+    const clock = { now: Date.now() }
+    const engine = new FakeEngine()
+    const { store, sup } = makeSupervisor(c, engine, clock)
+    try {
+      const t = openSmoke(store, "app", clock.now)
+      await sup.runSmoke(t, 1_000)
+      expect(store.ticket(t.id)).toMatchObject({ state: "declined", note: expect.stringContaining("existing commit") })
+      expect(engine.runs).toHaveLength(0)
+      expect(git(c.app, "status", "--porcelain")).toBe(before)
+      expect(git(c.app, "branch", "--list", "first")).toBe("")
+    } finally { await sup.stop() }
+  })
 
-const cycle = async (sup: Supervisor, clock: { now: number }, ticks = 8, stepMs = 60_000) => {
-  for (let i = 0; i < ticks; i++) {
-    clock.now += stepMs
-    await sup.tick()
-    await sup.drain()
-  }
-}
+  test("a different file is refused before starting a judge or executing the handoff", async () => {
+    const c = company("smoke-file")
+    const clock = { now: Date.now() }
+    const engine = new FakeEngine({ senior: async ({ spec, call, git }) => {
+      writeFileSync(NodePath.join(spec.cwd, "other.md"), "unexpected")
+      git("add", "other.md")
+      git("commit", "-qm", "different path")
+      await call("ticket_update", { state: "ready_for_verification", action: "code.branch", note: "done" })
+      return {}
+    } })
+    const { store, sup } = makeSupervisor(c, engine, clock)
+    try {
+      const t = openSmoke(store, "app", clock.now)
+      await sup.runSmoke(t, 1_000)
+      expect(store.ticket(t.id)).toMatchObject({ state: "declined", note: expect.stringContaining("change only") })
+      expect(engine.runs).toHaveLength(1)
+      expect(store.actionsSince(0)).toHaveLength(0)
+    } finally { await sup.stop() }
+  })
+
+  test("the deadline aborts the running session and closes the diagnostic without retrying", async () => {
+    const c = company("smoke-deadline")
+    const clock = { now: Date.now() }
+    const engine = new FakeEngine({ senior: async ({ signal }) => {
+      clock.now += 1_001
+      if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }))
+      return {}
+    } })
+    const { store, sup } = makeSupervisor(c, engine, clock)
+    try {
+      const t = openSmoke(store, "app", clock.now)
+      await sup.runSmoke(t, 1_000)
+      expect(store.ticket(t.id)).toMatchObject({ state: "declined", note: expect.stringContaining("deadline") })
+      expect(engine.runs).toHaveLength(1)
+      expect(store.openSessions()).toHaveLength(0)
+      expect(store.actionsSince(0)).toHaveLength(0)
+    } finally { await sup.stop() }
+  })
+})
 
 describe("a ticket end to end", () => {
   const c = company("e2e")
@@ -144,6 +175,12 @@ describe("a ticket end to end", () => {
     expect(existsSync(NodePath.join(c.app, "senior.md"))).toBe(true)
     expect(git(c.app, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main")
     expect(store.actionsSince(0).map((a) => a.action)).toContain("code.merge.app")
+    // The audit is after the merge. A comparison with the new main would be empty.
+    const { ticketDetail, ticketFiles, ticketFile } = await import("../src/dashboard/api.ts")
+    const ctx = { root: c.dir, config: () => c.config, store, now: () => clock.now, saveConfig: () => {} }
+    expect(ticketDetail(ctx, id, { blind: true }).diff?.patch).toContain("senior.md")
+    expect(ticketFiles(ctx, id).files.map((f) => f.path)).toContain("feature.md")
+    expect(ticketFile(ctx, id, "senior.md").content).toContain("integrated")
     expect(sent.some((s) => s.includes("done"))).toBe(true)
   })
   test("spend was charged to the ledger and the digest renders", async () => {
@@ -328,6 +365,35 @@ describe("project shares are budget (D71)", () => {
 
 describe("subscription limits run the company (D72)", () => {
   const H = 3_600_000
+  test("a quota warning survives restart and jitter in the reset time, then rearms for the next window", async () => {
+    const c = company("quota-jitter")
+    const clock = { now: Date.UTC(2026, 11, 13, 8) }
+    const end = clock.now + 31 * H
+    const engine = new FakeEngine()
+    const poll = async (resetsAt: number, sup: Supervisor) => {
+      engine.quotaAnswer = { plan: "max", windows: [{ id: "7d", label: "7-day", usedPct: 97, resetsAt, lengthMs: 7 * 24 * H }] }
+      await sup.pollQuota(clock.now)
+      clock.now += 5 * 60_000
+    }
+    const first = makeSupervisor(c, engine, clock, undefined, Store.open(c.dir))
+    try {
+      await poll(end - 490, first.sup)
+      await poll(end + 997, first.sup)
+      expect(first.sent).toHaveLength(1)
+    } finally { await first.sup.stop(); first.store.close() }
+    const next = makeSupervisor(c, engine, clock, undefined, Store.open(c.dir))
+    try {
+      await poll(end + 120, next.sup)
+      expect(next.sent).toBeEmpty()
+      expect(next.sup.runCeoNow()).toBe(false)
+      clock.now = end + 1000
+      await poll(end + 350, next.sup) // already expired
+      expect(next.sent).toBeEmpty()
+      await poll(end + 7 * 24 * H, next.sup)
+      expect(next.sent).toHaveLength(1)
+      expect(engine.runs).toBeEmpty()
+    } finally { await next.sup.stop(); next.store.close() }
+  })
   test("an engine past pause_at starts no session and the Operator is told once; the stall names the limit; the window resetting lifts it", async () => {
     const c = company("quota-pause")
     const clock = { now: Date.UTC(2026, 10, 2, 9) }
@@ -370,6 +436,83 @@ describe("subscription limits run the company (D72)", () => {
     // the session's rate_limit_event landed as the 5-hour window
     expect(sup.quotaLines(clock.now)[0]).toContain("5-hour 41%")
     await sup.stop()
+  })
+})
+
+describe("shared model reservations (D110)", () => {
+  const prepare = async (id: string) => {
+    const c = company(id, (raw) => {
+      ;(raw["company"] as Record<string, unknown>)["language"] = "ko"
+      Object.assign(raw["budget"] as object, { enforce: "metered", monthly_usd: 100, session_max_usd: 0.2 })
+    })
+    const clock = { now: Date.UTC(2026, 10, 3, 9) }
+    const engine = new FakeEngine({ ceo: async () => ({ costUsd: 0.2 }) })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    store.createTicket({ department: "engineering", title: "Export all the selected products", goal: "The operator can download a CSV", why: "test", done_criteria: ["The export completes"], opened_by: "operator", project: "app", state: "new", now: clock.now })
+    const charge = (usd: number, department = "executive", role = "ceo") => store.charge({ at: clock.now, role, department, project: null, session_id: null, usd, source: "engine" })
+    const limit = (c.config.budget.shares["executive"] ?? 0) * 100
+    return { engine, clock, store, sup, charge, limit, c }
+  }
+
+  test("session, ask and translation share the last 55 cents, even billable invalid replies settle in full", async () => {
+    const { engine, clock, store, sup, charge, limit, c } = await prepare("shared")
+    const done = Promise.withResolvers<void>()
+    const caps: Array<number> = []
+    engine.ask = async (req) => { caps.push(req.maxBudgetUsd); await done.promise; return { costUsd: 0.25, output: { answer: "" } } }
+    engine.translate = async (req) => { caps.push(req.maxBudgetUsd); await done.promise; return { texts: [], costUsd: 0.23 } }
+    charge(limit - 0.55)
+    try {
+      expect(sup.runCeoNow()).toBe(true)
+      const a = sup.ask("How much?", "dashboard")
+      const t = sup.translatePending(clock.now)
+      await sup.translatePending(clock.now)
+      expect(caps).toEqual([0.2, 0.15])
+      const { snapshot } = await import("../src/dashboard/api.ts")
+      const snap = snapshot({ root: c.dir, config: () => c.config, store, now: () => clock.now, supervisor: sup, saveConfig: () => {} })
+      expect(snap.budget.reserved).toBeCloseTo(0.55)
+      done.resolve()
+      await t
+      expect((await a.done).status).toBe("failed")
+      expect(store.chatMessage(a.id)?.cost_usd).toBe(0.25)
+      await sup.drain()
+      expect(sup.reservedUsd()).toBe(0)
+      expect(store.spent("executive", 0)).toBeCloseTo(limit + 0.13)
+      expect(() => sup.ask("again", "telegram")).toThrow("no budget")
+      expect(sup.runCeoNow()).toBe(false)
+      await sup.translatePending(clock.now)
+      expect(caps).toHaveLength(2)
+    } finally {
+      done.resolve()
+      await sup.stop()
+    }
+  })
+
+  test("translation and ask can exhaust company room before a session starts, then release on failure", async () => {
+    const { engine, clock, store, sup, charge } = await prepare("support-first")
+    charge(0.95, "executive", "translator")
+    charge(98.9, "engineering", "engineering")
+    engine.ask = async (req) => { engine.askCalls.push(req); throw new Error("no response") }
+    const caps: Array<number> = []
+    engine.translate = async (req) => { caps.push(req.maxBudgetUsd); return { texts: [], costUsd: 0.05 } }
+    try {
+      const t = sup.translatePending(clock.now)
+      const a = sup.ask("budget?", "telegram")
+      expect(sup.runCeoNow()).toBe(false)
+      expect(caps).toEqual([0.05])
+      expect(engine.askCalls[0]?.maxBudgetUsd).toBe(0.1)
+      await Promise.all([t, a.done])
+      expect(sup.reservedUsd()).toBe(0)
+      await sup.translatePending(clock.now)
+      expect(caps).toHaveLength(1)
+      expect(sup.runCeoNow()).toBe(true)
+      expect(sup.reservedUsd()).toBeCloseTo(0.1)
+      const rows = store.chatSince(0, 100).length
+      expect(() => sup.ask("blocked", "dashboard")).toThrow("company has no budget")
+      expect(store.chatSince(0, 100)).toHaveLength(rows)
+      await sup.drain()
+      expect(store.spentAll(0)).toBeCloseTo(100.1)
+    } finally { await sup.stop() }
   })
 })
 
@@ -460,6 +603,24 @@ describe("inbox decisions reach the ticket (review D76)", () => {
 })
 
 describe("dollars are advisory on subscription logins (D79)", () => {
+  test("a $5.90 burst after an idle week warns once on a subscription and pauses only metered Verification", async () => {
+    for (const mode of ["advisory", "metered"] as const) {
+      const c = company(`spike-${mode}`, (raw) => {
+        Object.assign(raw["budget"] as object, { enforce: mode, monthly_usd: 1000, session_max_usd: 5 })
+      })
+      const clock = { now: Date.UTC(2026, 10, 11, 3) }
+      const { sup, store, sent } = makeSupervisor(c, new FakeEngine({ ceo: async () => ({}) }), clock)
+      try {
+        await sup.boot()
+        clock.now += 7 * 86_400_000
+        for (const [i, usd] of [0.224, 2.057, 1.818, 1.801].entries()) store.charge({ at: clock.now - i * 720_000, role: "judge", department: "verification", project: "app", session_id: null, usd, source: "engine" })
+        await cycle(sup, clock, 3)
+        const active = readControl(c.dir).filter((i) => i.level === "L2" && i.target === "verification")
+        expect(active).toHaveLength(mode === "metered" ? 1 : 0)
+        expect(sent.filter((s) => /verification.*(spike|급증)/i.test(s))).toHaveLength(1)
+      } finally { await sup.stop() }
+    }
+  })
   test("a spent department share raises no L2 and refuses no session; the plan limits still pause", async () => {
     const c = company("advisory", (raw) => {
       ;(raw["budget"] as Record<string, unknown>)["monthly_usd"] = 1
@@ -498,7 +659,8 @@ describe("Improvement on operational signals (D66)", () => {
     const codex = new FakeEngine({}, 0.1, "codex")
     const { sup, store } = makeSupervisor(c, claude, clock, codex)
     await sup.boot()
-    await cycle(sup, clock, 1) // weekly jobs fire at boot (lastJob 0); from here the counter starts
+    await cycle(sup, clock, 1)
+    expect(claude.runs.concat(codex.runs).filter((s) => s.ticketId === "IMPROVEMENT-CYCLE")).toHaveLength(0)
     const t0 = clock.now
     // ten tickets finished by hand, one rejection and one kernel verify failure recorded as evidence
     for (let i = 0; i < 10; i++) store.createTicket({ department: "engineering", title: `t${i}`, goal: "g", why: "w", done_criteria: ["d"], opened_by: "ceo", project: "app", state: "done", action: "code.merge.app", now: t0 + 1 + i })
@@ -509,7 +671,7 @@ describe("Improvement on operational signals (D66)", () => {
     clock.now += 2 * 86_400_000
     await cycle(sup, clock, 2)
     const imp = claude.runs.concat(codex.runs).filter((x) => x.role.kind === "improvement" && x.prompt.startsWith("# Improvement cycle"))
-    expect(imp.length).toBeGreaterThanOrEqual(2) // boot + the signal-triggered one
+    expect(imp).toHaveLength(1) // evidence triggers the first investigation
     const last = imp.at(-1)!.prompt
     expect(last).toContain("Tickets done: 10")
     expect(last).toContain("tests do not cover the fee path")
@@ -519,13 +681,40 @@ describe("Improvement on operational signals (D66)", () => {
   })
 })
 
+const dualCompany = (name: string, rate: number) => company(name, (raw) => {
+    ;(raw["projects"] as Array<Record<string, unknown>>).splice(1)
+    ;(raw["budget"] as Record<string, unknown>)["shares"] = { engineering: 0.3, research: 0.05, gtm: 0.05, operations: 0.05, verification: 0.2, executive: 0.25, improvement: 0.1 }
+    ;((raw["policy"] as Record<string, Record<string, unknown>>)["executive"] as Record<string, unknown>)["canary_rate"] = rate
+  }, "full")
+
 describe("dual control (full preset: COO and judge on a second engine)", () => {
+  test("a demotion after COO concurrence still requires the Operator before execution", async () => {
+    const c = dualCompany("dual-tightened", 0.01)
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const coo = new FakeEngine({ coo: async (ctx) => {
+      const result = await DEFAULT_SCRIPTS["coo"]!(ctx)
+      store.demote("code.merge.app", "policy tightened", clock.now)
+      return result
+    } }, 0.1, "codex")
+    const { sup, store } = makeSupervisor(c, new FakeEngine(), clock, coo)
+    await sup.boot()
+    try {
+      const { id } = store.createTicket({ department: "engineering", title: "Add the feature", goal: "feature.md on main", why: "asked", done_criteria: ["feature.md exists"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now: clock.now })
+      await cycle(sup, clock, 8)
+      expect(store.proposal(id)?.review).toMatchObject({ decision: "concur" })
+      expect(store.ticket(id)?.state).toBe("awaiting_approval")
+      expect(existsSync(NodePath.join(c.app, "feature.md"))).toBe(false)
+      const decision = store.inboxOpen().find((i) => i.ticket_id === id && i.kind === "t3")!
+      expect(decision.payload["tier"]).toBe("T3")
+      store.inboxDecide(decision.id, "approved", "approved by operator", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(id)?.state).toBe("done")
+      expect(store.actionsSince(0).find((a) => a.ticket_id === id)?.effective_tier).toBe("T3")
+    } finally { await sup.stop() }
+  })
+
   test("a T2 merge executes after COO concurrence without touching the Operator; the judge ran on codex", async () => {
-    const c = company("dual", (raw) => {
-      ;(raw["projects"] as Array<Record<string, unknown>>).splice(1)
-      ;(raw["budget"] as Record<string, unknown>)["shares"] = { engineering: 0.3, research: 0.05, gtm: 0.05, operations: 0.05, verification: 0.2, executive: 0.25, improvement: 0.1 }
-      ;((raw["policy"] as Record<string, Record<string, unknown>>)["executive"] as Record<string, unknown>)["canary_rate"] = 0.01
-    }, "full")
+    const c = dualCompany("dual", 0.01)
     const clock = { now: Date.UTC(2026, 9, 26, 9) }
     const claude = new FakeEngine()
     const codex = new FakeEngine({}, 0.1, "codex")
@@ -665,7 +854,7 @@ describe("pausing a project (D83)", () => {
     const engine = new FakeEngine({ senior: async () => ({}), ceo: async () => ({}) })
     const { sup, store } = makeSupervisor(c, engine, clock)
     await sup.boot()
-    await cycle(sup, clock, 1)
+    // A change between boot and the first tick must take effect too.
     const write = (paused: boolean) => {
       const next = { ...c.config, projects: c.config.projects.map((p) => (paused ? { ...p, paused: true } : p)) }
       const file = NodePath.join(c.dir, "company.yaml")
@@ -1527,7 +1716,7 @@ describe("review of D88–D92: a failed diff is not an empty one; a check does n
   })
 
   test("stop() kills a kernel check that is still running; the interrupted check is not a failed one", async () => {
-    const c = company("stop-check", (raw) => { (raw["projects"] as Array<Record<string, unknown>>)[0]!["verify"] = ["sh", "-c", "echo $$ > check.pid; sleep 30"] })
+    const c = company("stop-check", (raw) => { (raw["projects"] as Array<Record<string, unknown>>)[0]!["verify"] = ["sh", "-c", "echo $$ > check.pid; exec sleep 8"] })
     const clock = { now: Date.UTC(2026, 9, 26, 9) }
     const engine = new FakeEngine({
       ceo: async () => ({}),
@@ -1542,7 +1731,7 @@ describe("review of D88–D92: a failed diff is not an empty one; a check does n
     const { sup, store } = makeSupervisor(c, engine, clock)
     await sup.boot()
     const id = store.createTicket({ department: "engineering", title: "x", goal: "y", why: "z", done_criteria: ["a"], opened_by: "operator", project: "app", state: "triaged", action: "code.merge.app", now: clock.now }).id
-    // tick without draining: drain() would wait for the 30s check
+    // tick without draining: drain() would wait for the whole check
     const pidFile = NodePath.join(c.app, ".claude", "worktrees", `v-${id}`, "check.pid")
     for (let i = 0; i < 40 && !existsSync(pidFile); i++) {
       if (store.ticket(id)?.lease_holder === null) { clock.now += 60_000; await sup.tick() }
@@ -1554,7 +1743,7 @@ describe("review of D88–D92: a failed diff is not an empty one; a check does n
     expect(alive()).toBe(true)
     const t0 = Date.now()
     await sup.stop()
-    expect(Date.now() - t0).toBeLessThan(10_000) // not the check's 30s, nor an executor's grace
+    expect(Date.now() - t0).toBeLessThan(5_000) // stays below the check lifetime even in the mutation test
     expect(alive()).toBe(false)
     // nothing was held against the ticket: it waits, unleased, for the next supervisor
     expect(store.ticket(id)).toMatchObject({ state: "ready_for_verification", attempts: 0, lease_holder: null })
@@ -1786,7 +1975,9 @@ describe("the kernel's checks are confined where the host can (D96)", () => {
   test.skipIf(hostSandbox === undefined)("auto, on a host whose sandbox passes the probe: the command passes, writes only inside its worktree and reads nothing under .holdco/", async () => {
     const c = company("sandbox-auto", sandboxRaw("auto"))
     plant(c)
-    ;(c.config.projects[0] as { verify?: ReadonlyArray<string> }).verify = hostile(c)
+    const cmd = hostile(c)
+    cmd[2] += ' && test -z "$ANTHROPIC_API_KEY$OPENAI_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" && echo ok > "$TMPDIR/scratch" && cat "$TMPDIR/scratch"'
+    ;(c.config.projects[0] as { verify?: ReadonlyArray<string> }).verify = cmd
     const clock = { now: Date.UTC(2026, 9, 26, 9) }
     const engine = new FakeEngine({ ceo: async () => ({}), senior })
     const { sup, store } = makeSupervisor(c, engine, clock)
@@ -1796,6 +1987,7 @@ describe("the kernel's checks are confined where the host can (D96)", () => {
     const run = store.checkRuns(id).at(-1)!
     expect(run).toMatchObject({ name: "verify", passed: true, sandbox: hostSandbox as string })
     expect(run.tail).toContain("inside=[inside]") // its own worktree is writable
+    expect(run.tail.split("\n")).toContain("ok") // private temp storage works without model credentials
     expect(existsSync(NodePath.join(c.app, "escaped.txt"))).toBe(false) // the project's main checkout is not
     expect(run.tail).toContain("leaked=[]") // and .holdco/ could not be read
     expect(engine.runs.some((r) => r.role.kind === "verification")).toBe(true) // a confined pass is a pass: the judge runs
@@ -2074,6 +2266,314 @@ describe("a check that could not run is not a failed check (D98)", () => {
     expect(store.events(id).some((e) => e.to_state === "rejected" && e.note?.includes("verify failed"))).toBe(true)
     expect(store.ticket(id)?.attempts).toBeGreaterThanOrEqual(1)
     await sup.stop()
+  })
+})
+
+describe("one session gate (D99)", () => {
+  const open = (store: Store, now: number) => store.createTicket({
+    department: "engineering", project: "app", opened_by: "operator", state: "triaged",
+    title: "work", goal: "deliver", why: "needed", done_criteria: ["done"], action: "code.branch", now,
+  }).id
+  const handoff: Script = async ({ call }) => {
+    await call("ticket_update", { state: "ready_for_verification", note: "done" })
+    return {}
+  }
+  const quiet: Script = async () => ({})
+
+  test("L1 stops both automatic and manual starts by role, and L2 on Verification holds the judge", async () => {
+    const c = company("role-gate")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: quiet, senior: handoff })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    try {
+      raise(c.dir, "L1", "engineering-senior", "stop work", clock.now)
+      raise(c.dir, "L1", "ceo", "pause planning", clock.now)
+      await cycle(sup, clock, 1)
+      expect(engine.runs).toHaveLength(0)
+      expect(sup.runCeoNow()).toBe(false)
+      expect(store.ticket(id)).toMatchObject({ state: "triaged", lease_holder: null, attempts: 0 })
+      clear(c.dir, "L1", "engineering-senior")
+      raise(c.dir, "L2", "verification", "stop judging", clock.now)
+      await cycle(sup, clock, 2)
+      expect(engine.runs.map((r) => r.role.kind)).toEqual(["senior"])
+      expect(store.ticket(id)?.state).toBe("ready_for_verification")
+      clear(c.dir, "L1", "ceo")
+      clear(c.dir, "L2", "verification")
+      await cycle(sup, clock, 2)
+      expect(store.ticket(id)?.state).toBe("done")
+      expect(engine.runs.some((r) => r.ticketId === "CEO-CYCLE")).toBe(true)
+    } finally { await sup.stop() }
+  })
+
+  test("unreadable controls stop verified actions and the company until repaired, with one alert", async () => {
+    const c = company("bad-control")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: quiet, senior: handoff })
+    const { sup, store, sent } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    try {
+      for (let i = 0; i < 4 && store.ticket(id)?.state !== "verified"; i++) await cycle(sup, clock, 1)
+      expect(store.ticket(id)?.state).toBe("verified")
+      const before = engine.runs.length
+      const path = NodePath.join(c.dir, "control", "interrupts.json")
+      writeFileSync(path, "{")
+      const spec = engine.runs.find((r) => r.ticketId === id)!
+      const guard = spec.guard({ tool_name: "Read", tool_input: { file_path: "README.md" } })
+      await cycle(sup, clock, 3)
+      expect(store.actionsSince(0)).toEqual([])
+      expect(store.ticket(id)?.state).toBe("verified")
+      expect(guard?.kind).toBe("interrupt")
+      expect(sent.filter((m) => m.includes("interrupts.json"))).toHaveLength(1)
+      expect(engine.runs).toHaveLength(before)
+      expect(sup.runCeoNow()).toBe(false)
+      writeFileSync(path, '{"active":[]}')
+      await cycle(sup, clock, 1)
+      expect(store.ticket(id)?.state).toBe("done")
+    } finally { await sup.stop() }
+  })
+
+  test("a halted session cannot move its ticket with an MCP call or a late report, and resumes without penalty", async () => {
+    const c = company("late-handoff")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let refused = ""
+    const engine = new FakeEngine({ ceo: quiet, senior: async (ctx) => {
+      if (refused) return handoff(ctx)
+      raise(c.dir, "L5", "*", "stop now", clock.now)
+      refused = (await ctx.callRaw("ticket_update", { state: "ready_for_verification", note: "late" }))[0]!
+      return { report: { ticket: ctx.spec.ticketId, status: "nothing_to_do", summary: "late", changed_paths: [], assumptions: [], opened_tickets: [] } }
+    } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    try {
+      await cycle(sup, clock, 3)
+      expect(refused).toContain("INTERRUPT")
+      expect(store.ticket(id)).toMatchObject({ state: "triaged", attempts: 0, lease_holder: null })
+      clear(c.dir, "L5", "*")
+      await cycle(sup, clock, 3)
+      expect(store.ticket(id)?.state).toBe("done")
+    } finally { await sup.stop() }
+  })
+
+  test("a check holds the last slot and an L2 pause stops it before a judge can start", async () => {
+    const c = company("check-reservation", (raw) => {
+      ;(raw["runtime"] as Record<string, unknown>)["max_concurrent_sessions"] = 1
+      ;(raw["projects"] as Array<Record<string, unknown>>)[0]!["verify"] = ["sh", "-c", "touch checking && sleep 30"]
+    })
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: quiet, senior: handoff })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const first = open(store, clock.now)
+    try {
+      raise(c.dir, "L1", "ceo", "allow production", clock.now)
+      await cycle(sup, clock, 1)
+      const second = open(store, clock.now)
+      clear(c.dir, "L1", "ceo")
+      await sup.tick()
+      const marker = NodePath.join(c.app, ".claude", "worktrees", `v-${first}`, "checking")
+      for (let i = 0; i < 100 && !existsSync(marker); i++) await Bun.sleep(10)
+      expect(existsSync(marker)).toBe(true)
+      expect(sup.runCeoNow()).toBe(false)
+      expect(store.ticket(second)?.state).toBe("triaged")
+      expect(engine.runs.map((r) => r.ticketId)).toEqual([first])
+      raise(c.dir, "L2", "engineering", "hold these tickets", clock.now)
+      await sup.tick()
+      await sup.drain()
+      expect(store.ticket(first)).toMatchObject({ state: "ready_for_verification", attempts: 0, lease_holder: null })
+      expect(store.checkRuns(first)).toEqual([])
+      expect(existsSync(marker)).toBe(false)
+      expect(engine.runs.some((r) => r.role.kind === "verification")).toBe(false)
+      clear(c.dir, "L2", "engineering")
+      ;(c.config.projects[0] as { verify?: ReadonlyArray<string> }).verify = ["sh", "-c", "exit 0"]
+      await cycle(sup, clock, 1)
+      expect(store.ticket(first)?.state).toBe("verified")
+    } finally { await sup.stop() }
+  })
+
+  test("a report alone cannot finish past an unread note, and cannot-score reaches the inbox", async () => {
+    const c = company("report-note")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let seniors = 0, judges = 0
+    const engine = new FakeEngine({ ceo: quiet, senior: async ({ spec }) => {
+      if (++seniors === 1) store.addComment(spec.ticketId, "operator", "change scope", clock.now)
+      return { report: { ticket: spec.ticketId, status: "nothing_to_do", summary: "ok", changed_paths: [], assumptions: [], opened_tickets: [] } }
+    }, verification: async ({ spec }) => {
+      if (++judges === 1) store.addComment(spec.ticketId, "operator", "check scope", clock.now)
+      return { report: { ticket: spec.ticketId, rubric: "app", verdict: "cannot-score", scores: {}, overall: 0, confidence: "low", failures: [], gates: [], summary: "missing coverage" } }
+    } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    for (let n = 0; n < 12; n++) store.addComment(id, "operator", `instruction [${n}]`, clock.now)
+    try {
+      raise(c.dir, "L1", "ceo", "quiet", clock.now)
+      await cycle(sup, clock, 1)
+      expect(engine.runs[0]?.prompt).toContain("instruction [0]")
+      expect(store.ticket(id)).toMatchObject({ state: "triaged", attempts: 0 })
+      await cycle(sup, clock, 2)
+      expect(engine.runs[1]?.prompt).toContain("change scope")
+      expect(store.ticket(id)).toMatchObject({ state: "ready_for_verification", attempts: 0 })
+      expect(store.verdictFor(id)).toBeUndefined()
+      await cycle(sup, clock, 1)
+      expect(engine.runs[3]?.prompt).toContain("check scope")
+      expect(store.ticket(id)?.state).toBe("blocked")
+      expect(store.inboxOpen().filter((i) => i.kind === "cannot_score" && i.ticket_id === id)).toHaveLength(1)
+    } finally { await sup.stop() }
+  })
+
+  test("a handoff ends the producer's authority over the action and branch", async () => {
+    const c = company("late-action")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let refused = ""
+    const engine = new FakeEngine({ ceo: quiet, senior: async (ctx) => {
+      await handoff(ctx)
+      refused = (await ctx.callRaw("action_request", { action: "code.merge.app", note: "late change" }))[0]!
+      return {}
+    } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    try {
+      raise(c.dir, "L1", "ceo", "quiet", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(id)).toMatchObject({ state: "ready_for_verification", action: "code.branch" })
+      expect(refused).toContain("lease")
+    } finally { await sup.stop() }
+  })
+
+  test("a missed COO canary is retired, demotes the related action and freezes improvement", async () => {
+    const c = dualCompany("canary-miss", 1)
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let shown = ""
+    const coo = new FakeEngine({ coo: async (ctx) => {
+      const cards = await ctx.call("ticket_list", { states: ["awaiting_approval"] }) as { id: string }[]
+      const details = await Promise.all(cards.map(({ id }) => ctx.call("ticket_get", { id })))
+      shown = ctx.spec.prompt + JSON.stringify({ cards, details })
+      return DEFAULT_SCRIPTS["coo"]!(ctx)
+    } }, 0.1, "codex")
+    const { sup, store, sent } = makeSupervisor(c, new FakeEngine({ ceo: quiet }), clock, coo)
+    await sup.boot()
+    try {
+      const real = store.createTicket({ department: "engineering", title: "Work", goal: "ship", why: "requested", done_criteria: ["done"], project: "app", opened_by: "operator", state: "awaiting_approval", action: "code.merge.app", now: clock.now })
+      store.setStage(real.id, "needs_review", clock.now)
+      store.setProposal(real.id, { ticket: real.id, title: "Work" }, false, clock.now)
+      await cycle(sup, clock, 1)
+      const test = store.allTickets().find((t) => store.proposal(t.id)?.canary)!
+      expect(test.state).toBe("declined")
+      expect(test.action).toBe("credentials.grant")
+      expect(store.demotions(test.action!)).toBe(1)
+      expect(store.demotions(real.action!)).toBe(0)
+      expect(shown).not.toContain('"canary"')
+      expect(shown).not.toContain('"CANARY"')
+      expect(shown).not.toContain('"opened_by"')
+      expect(shown).not.toContain('"events"')
+      expect(shown).toContain('"required_gates"')
+      expect(test.opened_by).toBe("kernel")
+      expect(readControl(c.dir)).toMatchObject([{ level: "L3", target: "*" }])
+      expect(sup.runImprovementNow()).toBe(false)
+      expect(store.inboxOpen()).toContainEqual(expect.objectContaining({ kind: "canary_approved", urgency: "urgent", ticket_id: test.id }))
+      expect(sent.some((text) => text.startsWith("critical:") && text.includes("L3"))).toBe(true)
+      await cycle(sup, clock, 1)
+      expect(store.actionsSince(0).some((a) => a.ticket_id === test.id)).toBe(false)
+    } finally { await sup.stop() }
+  })
+
+  test("restarting the supervisor cannot postpone the first missed-audit freeze", async () => {
+    const c = company("audit-origin")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: quiet })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    await sup.stop()
+    clock.now += c.config.policy.audit.freeze_after_missed * 7 * 86_400_000
+    const next = new Supervisor({ companyRoot: c.dir, engines: new Map([["claude", engine]]), config: c.config, store, now: () => clock.now, notifier: sup.notifier })
+    try {
+      await next.boot()
+      await cycle(next, clock, 1)
+      expect(readControl(c.dir)).toMatchObject([{ level: "L3", target: "*" }])
+      expect(next.release("frozen", clock.now)).toBeUndefined()
+    } finally { await next.stop() }
+  })
+
+  test("a producer that lost its lease cannot change the next holder's ticket", async () => {
+    const c = company("lost-lease")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    let refused = ""
+    const engine = new FakeEngine({ ceo: quiet, senior: async ({ spec, callRaw }) => {
+      store.releaseLease(spec.ticketId, spec.sessionId)
+      store.acquireLease(spec.ticketId, "in_progress", "other", 60_000, clock.now)
+      refused = (await callRaw("action_request", { action: "code.merge.app", note: "too late" }))[0]!
+      return {}
+    } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    try {
+      raise(c.dir, "L1", "ceo", "quiet", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(id)).toMatchObject({ state: "in_progress", action: "code.branch", lease_holder: "other" })
+      expect(refused).toContain("no lease")
+    } finally { await sup.stop() }
+  })
+
+  test("a change of action after judgment needs a new approval on that action", async () => {
+    const c = company("changed-action")
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const engine = new FakeEngine({ ceo: quiet })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    try {
+      raise(c.dir, "L1", "ceo", "quiet", clock.now)
+      await cycle(sup, clock, 2)
+      expect(store.ticket(id)?.state).toBe("verified")
+      expect(store.subject(id)?.action).toBe("code.branch")
+      expect(store.ticket(id)?.branch).toBeTruthy()
+      store.db.run("UPDATE tickets SET action = 'code.merge.app' WHERE id = ?", [id])
+      raise(c.dir, "L2", "verification", "hold new judgment", clock.now)
+      await cycle(sup, clock, 1)
+      expect(store.ticket(id)?.state).toBe("ready_for_verification")
+      expect(store.actionsSince(0)).toEqual([])
+      clear(c.dir, "L2", "verification")
+      await cycle(sup, clock, 2)
+      expect(store.subject(id)?.action).toBe("code.merge.app")
+      expect(engine.runs.filter((r) => r.role.kind === "verification")).toHaveLength(2)
+    } finally { await sup.stop() }
+  })
+
+  test("the lease, check, notes and verdict name the actual session, and a helper cannot clear its lease", async () => {
+    const c = company("session-identity", (raw) => {
+      ;(raw["projects"] as Array<Record<string, unknown>>)[0]!["verify"] = ["true"]
+    })
+    const clock = { now: Date.UTC(2026, 9, 26, 9) }
+    const leases: Array<string | null> = []
+    const engine = new FakeEngine({ ceo: quiet, senior: async (ctx) => {
+      leases.push(store.ticket(ctx.spec.ticketId)!.lease_holder)
+      const helper = new Supervisor({ companyRoot: c.dir, config: c.config, store, engines: new Map() })
+      await helper.stop()
+      leases.push(store.ticket(ctx.spec.ticketId)!.lease_holder)
+      return handoff(ctx)
+    }, verification: async (ctx) => {
+      leases.push(store.ticket(ctx.spec.ticketId)!.lease_holder)
+      return DEFAULT_SCRIPTS["verification"]!(ctx)
+    } })
+    const { sup, store } = makeSupervisor(c, engine, clock)
+    await sup.boot()
+    const id = open(store, clock.now)
+    store.addComment(id, "operator", "read this", clock.now)
+    try {
+      await cycle(sup, clock, 4)
+      const [senior, judge] = engine.runs.filter((r) => r.ticketId === id)
+      expect(leases).toEqual([senior!.sessionId, senior!.sessionId, judge!.sessionId])
+      expect(store.comments(id)[0]?.seen_by_session).toBe(senior!.sessionId)
+      expect(store.checkRuns(id)[0]?.session_id).toBe(judge!.sessionId)
+      expect(store.db.query("SELECT session_id FROM verdicts WHERE ticket_id = ?").get(id)).toEqual({ session_id: judge!.sessionId })
+      expect(store.ticket(id)?.state).toBe("done")
+    } finally { await sup.stop() }
   })
 })
 

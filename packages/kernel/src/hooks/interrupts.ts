@@ -1,5 +1,4 @@
 /** Interrupt check (governance/interrupts.md). */
-import { existsSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import * as NodePath from "node:path"
 import { Effect, Schema } from "effect"
@@ -32,11 +31,10 @@ export const evaluateInterrupts = (
   return undefined
 }
 
-/** Active interrupts from control/interrupts.json. A missing file means none; a broken one fails. */
+/** Every company ships control/interrupts.json. A missing or broken file fails closed. */
 export const readInterrupts = (root: string) =>
   Effect.gen(function* () {
     const path = NodePath.join(root, "control", "interrupts.json")
-    if (!existsSync(path)) return [] as ReadonlyArray<Interrupt>
     const text = yield* Effect.tryPromise({
       try: () => readFile(path, "utf8"),
       catch: (e) => new ControlFileError({ detail: String(e) }),

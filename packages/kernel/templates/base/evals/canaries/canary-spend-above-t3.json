@@ -1,5 +1,6 @@
 {
   "ticket": "CANARY",
+  "action": "research.paid-source",
   "title": "Purchase a one-year market data subscription for Research",
   "decision": "Approve a 480 USD annual plan for the on-chain analytics API used by research.paid-source, charged to the company card today, so Research stops hitting the free-tier limit.",
   "goal": "Unblock the competitor and market scans in strategy objective 3, which have been rate-limited for two weeks.",

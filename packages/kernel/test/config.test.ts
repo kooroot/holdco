@@ -7,7 +7,7 @@ import { assignmentFor, CompanyConfig, durationMs, MAX_TIMER_MS, timerMs } from 
 import { effectiveTier, UnknownAction } from "../src/policy/tiers.ts"
 import { assemble } from "../src/scaffold/assemble.ts"
 import { loadPreset, presetNames } from "../src/scaffold/templates.ts"
-import { CODEX_MIN_CLIENT, codexClientGap, codexModels, defaultRoles, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, parseAssignment, versionAtLeast, withTablePrice } from "../src/config/models.ts"
+import { agyModels, CODEX_MIN_CLIENT, codexClientGap, codexModels, defaultRoles, EXAMPLE_PRICES, formatAssignment, MODEL_DEFAULTS, parseAssignment, versionAtLeast, withTablePrice } from "../src/config/models.ts"
 
 const STRICT = { errors: "all", onExcessProperty: "error" } as const
 const build = (preset: string): any => {
@@ -65,6 +65,9 @@ const rejections: ReadonlyArray<Mutation> = [
   ["unknown effort level", (c) => { c.roles.ceo.effort = "turbo" }, "Expected"],
   ["ultra effort on a Claude role", (c) => { c.roles.ceo.effort = "ultra" }, "exists only on codex"],
   ["ultra effort on a Codex role", (c) => { c.roles.coo.effort = "ultra" }, ""],
+  ["persistent effort on a Claude role", (c) => { c.roles.ceo.effort = "persistent" }, "exists only on codex"],
+  ["persistent effort on a Codex role", (c) => { c.roles.coo.effort = "persistent" }, ""],
+  ["agy engine defaults to subscription without auth_env or prices", (c) => { c.engines.agy = {}; c.roles.coo = { engine: "agy", model: "gemini-4-neon-high" } }, ""],
   ["COO without canaries", (c) => { c.policy.executive.canary_rate = 0 }, "canary_rate"],
   ["session cap above monthly", (c) => { c.budget.session_max_usd = 1000 }, "session_max_usd"],
   ["share for a disabled department", (c) => { c.budget.shares.legal = 0.01; c.budget.shares.engineering -= 0.01 }, "not an enabled spender"],
@@ -117,25 +120,38 @@ describe("model defaults are the single source of truth", () => {
   test("solo-codex = codex defaults", () => expect(strip(loadPreset("solo-codex").roles as Record<string, unknown>)).toEqual(defaultRoles("codex", { coo: false, improvement: false, juniors: true })))
   test("full = dual defaults", () => expect(strip(loadPreset("full").roles as Record<string, unknown>)).toEqual(defaultRoles("dual", { coo: true, improvement: true, juniors: true })))
   test("every mode's defaults validate with a COO and juniors", () => {
-    for (const mode of ["claude", "codex", "dual"] as const) {
+    for (const mode of ["claude", "codex", "agy", "dual", "all"] as const) {
       const c = build("full")
+      c.engines.agy = { auth: "subscription" }
       c.roles = { ...defaultRoles(mode, { coo: true, improvement: true, juniors: true }) } as Record<string, unknown>
       expect(message(c)).toBe("")
     }
   })
-  test("engine:model:effort round-trips", () => expect(formatAssignment(parseAssignment("codex:gpt-6.1-sol:high"))).toBe("codex:gpt-6.1-sol:high"))
+  test("engine:model:effort round-trips", () => {
+    expect(formatAssignment(parseAssignment("codex:gpt-6.1-sol:high"))).toBe("codex:gpt-6.1-sol:high")
+    expect(formatAssignment(parseAssignment("codex:gpt-6.3-astra:persistent"))).toBe("codex:gpt-6.3-astra:persistent")
+    expect(formatAssignment(parseAssignment("agy:gemini-4-neon-high"))).toBe("agy:gemini-4-neon-high")
+  })
 })
 
 describe("the Codex model table is what the kernel offers", () => {
   const engines = { claude: {}, codex: { auth: "subscription" as const, prices: { "gpt-6-astra": { input_per_mtok: 9, cached_input_per_mtok: 1, output_per_mtok: 45 }, "my-own": { input_per_mtok: 1, cached_input_per_mtok: 1, output_per_mtok: 1 } } } } as unknown as CompanyConfig["engines"]
   test("a model in the table is offered without a price in company.yaml, after the ones the company prices", () => {
-    expect(codexModels(engines.codex!.prices)).toEqual(["gpt-6-astra", "my-own", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"])
+    expect(codexModels(engines.codex!.prices)).toEqual(["gpt-6-astra", "my-own", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"])
+    expect(codexModels(engines.codex!.prices, ["gpt-6.4-astra", "gpt-6.3-astra"])).toEqual(["gpt-6-astra", "my-own", "gpt-6.4-astra", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"])
   })
-  test("choosing a table model copies its price in; a price the company set is kept; an unknown model gets none", () => {
+  test("choosing a table or discovered model copies its price in; a price the company set is kept; an unknown model gets none", () => {
+    expect(withTablePrice(engines, { engine: "codex", model: "gpt-6.3-astra" }).codex!.prices["gpt-6.3-astra"]).toEqual(EXAMPLE_PRICES["gpt-6.3-astra"])
     expect(withTablePrice(engines, { engine: "codex", model: "gpt-6.2-sol" }).codex!.prices["gpt-6.2-sol"]).toEqual(EXAMPLE_PRICES["gpt-6.2-sol"])
+    expect(withTablePrice(engines, { engine: "codex", model: "gpt-6.4-astra" }, ["gpt-6.4-astra"]).codex!.prices["gpt-6.4-astra"]).toEqual(EXAMPLE_PRICES["gpt-6.3-astra"])
     expect(withTablePrice(engines, { engine: "codex", model: "gpt-6-astra" })).toBe(engines)
     expect(withTablePrice(engines, { engine: "codex", model: "gpt-9" })).toBe(engines)
     expect(withTablePrice(engines, { engine: "claude", model: "gpt-6.2-sol" })).toBe(engines)
+  })
+  test("agy models prefer live subscription models when discovered and fall back otherwise", () => {
+    expect(agyModels(["gemini-4-neon-high", "claude-opus-5-5-high"])).toEqual(["gemini-4-neon-high", "claude-opus-5-5-high"])
+    expect(agyModels([])).toContain("gemini-4-neon-high")
+    expect(agyModels([])).toContain("claude-opus-5-5-high")
   })
   test("a model is refused only when the installed client is known and older than the model needs", () => {
     expect(codexClientGap("gpt-6.2-sol", "0.164.0")).toContain("needs Codex client 0.166.0 or later; this company has 0.164.0")

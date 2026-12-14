@@ -9,14 +9,14 @@
  * performs — and each takes effect only when the Operator confirms it.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { committedStrategy } from "./org.ts"
 import * as NodePath from "node:path"
 import type { CompanyConfig, EngineId, Price, RoleAssignment } from "../config/company.ts"
 import { MODEL_DEFAULTS } from "../config/models.ts"
 import { act, type Action, ActionError, type DashboardContext, snapshot, ticketDetail, ticketFiles } from "../dashboard/api.ts"
 import type { Engine } from "../engine/types.ts"
 import type { ChatRow, Store } from "../store/store.ts"
-import { readControl } from "./control.ts"
+import { activeControl } from "./control.ts"
 import { readSessionEvents } from "./journal.ts"
 import { progressLines } from "./roadmap.ts"
 import { defaultBranch } from "./worktrees.ts"
@@ -191,8 +191,8 @@ export const askContext = (src: AskSource, question: string, history: ReadonlyAr
   out.push(`INTERRUPTS: ${S.interrupts.length ? S.interrupts.map((i) => `${i.level} on ${i.target} (${clip(i.reason, 120)})`).join("; ") : "none"}`)
   for (const q of S.quotas) out.push(`PLAN LIMIT ${q.engine}${q.plan ? ` (${q.plan})` : ""}: ${q.windows.map((w) => `${w.label} ${Math.round(w.used_pct)}% used${w.resets_at ? `, resets in ${until(w.resets_at - now)}` : ""}`).join("; ")} — ${q.verdict.kind === "ok" ? "ok" : `${q.verdict.kind}: ${q.verdict.reason ?? ""}`}`)
   out.push(`SPEND: $${S.budget.spent_month.toFixed(2)} this month, $${S.budget.spent_today.toFixed(2)} in the last 24h${S.budget.mode === "advisory" ? " (API-rate equivalent; the company runs on subscription logins, so the plan limits above are the real cap)" : ` of a $${S.budget.monthly} monthly budget`}`)
-  const strategy = NodePath.join(src.root, "docs", "holdco", "strategy.md")
-  if (existsSync(strategy)) out.push(`STRATEGY (docs/holdco/strategy.md):\n${readFileSync(strategy, "utf8").trim().slice(0, 1500)}`)
+  const strategy = committedStrategy(src.root)
+  if (strategy) out.push(`STRATEGY (governance/strategy.md):\n${strategy.trim().slice(0, 1500)}`)
 
   out.push("", "ROADMAPS — how far each project is (a done milestone counts 1, an open one the share of its tickets done; ✓ done, ▶ in progress, · not started):")
   out.push(...progressLines(src.store, config, { detail: true }))
@@ -259,11 +259,12 @@ export const assistantFor = (config: CompanyConfig, engines: ReadonlyMap<EngineI
     ...(config.roles.assistant ? [config.roles.assistant] : []),
     ...(config.engines.claude ? [MODEL_DEFAULTS.claude.executive] : []),
     ...(config.engines.codex ? [config.roles.ceo?.engine === "codex" ? config.roles.ceo : MODEL_DEFAULTS.codex.executive] : []),
+    ...(config.engines.agy ? [config.roles.ceo?.engine === "agy" ? config.roles.ceo : MODEL_DEFAULTS.agy.executive] : []),
   ]
   for (const a of candidates) {
     const engine = engines.get(a.engine)
     if (!engine?.ask || !config.engines[a.engine]) continue
-    const price = a.engine === "codex" ? config.engines.codex?.prices[a.model] : undefined
+    const price = a.engine === "codex" ? config.engines.codex?.prices[a.model] : a.engine === "agy" ? config.engines.agy?.prices?.[a.model] : undefined
     return { engine, assignment: a, ...(price ? { price } : {}) }
   }
   return undefined
@@ -334,7 +335,7 @@ export const toActions = (p: Proposal, src: AskSource): Array<Action> => {
         return [{ kind: "project_pause", id: p.project.trim(), paused: false }]
       }
       const target = p.department.trim() || "*"
-      const active = (() => { try { return readControl(src.root) } catch { return [] } })().filter((i) => i.target === target)
+      const active = activeControl(src.root).filter((i) => i.target === target)
       if (active.length === 0) throw new ActionError(`nothing is paused on ${target}`)
       return active.map((i) => ({ kind: "resume" as const, level: i.level, target: i.target }))
     }
@@ -359,6 +360,7 @@ const asProposal = (raw: unknown): Proposal | undefined => {
 }
 
 export interface AskDeps extends AskSource {
+  readonly allowance: (engine: EngineId) => number | string
   readonly engines: ReadonlyMap<EngineId, Engine>
   readonly env: (engine: EngineId) => Record<string, string | undefined>
   readonly log?: (line: string) => void
@@ -371,7 +373,7 @@ export const thread = (store: Store): Array<ChatRow> => store.chatSince(Number(s
  * Record the question, start the answer, return at once: `id` is the answer's row (pending until `done`
  * settles — it never rejects; a failure is an answer that says what went wrong).
  */
-export const startAsk = (deps: AskDeps, text: string, channel: string): { id: number; done: Promise<ChatRow> } => {
+export const startAsk = (deps: AskDeps, text: string, channel: string) => {
   const question = text.trim()
   if (!question) throw new ActionError("ask something")
   if (question.length > 4000) throw new ActionError("that is too long for one question (4000 characters)")
@@ -380,14 +382,20 @@ export const startAsk = (deps: AskDeps, text: string, channel: string): { id: nu
   const who = assistantFor(config, deps.engines)
   if (!who) throw new ActionError("no engine here can answer: the supervisor's engines have no ask support")
   if (thread(store).some((m) => m.status === "pending")) throw new ActionError(config.company.language === "ko" ? "이전 질문에 아직 답하는 중입니다." : "still answering your previous message")
+  const cap = deps.allowance(who.engine.id)
+  if (typeof cap === "string") throw new ActionError(cap)
   const history = thread(store).filter((m) => m.status === "done").slice(-HISTORY)
   const at = deps.now()
   store.chatAdd({ at, channel, author: "operator", text: question })
   const id = store.chatAdd({ at, channel, author: "assistant", text: "", status: "pending" })
   const done = (async (): Promise<ChatRow> => {
+    let cost_usd = 0
     try {
       const prompt = askContext(deps, question, history)
-      const r = await (who.engine.ask as NonNullable<Engine["ask"]>)({ system: systemPrompt(config), prompt, schema: ANSWER_SCHEMA, model: who.assignment.model, ...(who.assignment.effort ? { effort: who.assignment.effort } : {}), ...(who.price ? { price: who.price } : {}), env: deps.env(who.engine.id), cwd: deps.root, timeoutMs: ASK_TIMEOUT_MS })
+      const r = await (who.engine.ask as NonNullable<Engine["ask"]>)({ maxBudgetUsd: cap, system: systemPrompt(config), prompt, schema: ANSWER_SCHEMA, model: who.assignment.model, ...(who.assignment.effort ? { effort: who.assignment.effort } : {}), ...(who.price ? { price: who.price } : {}), env: deps.env(who.engine.id), cwd: deps.root, timeoutMs: ASK_TIMEOUT_MS })
+      cost_usd = r.costUsd
+      if (r.costUsd > 0) store.charge({ at: deps.now(), role: "assistant", department: "executive", project: null, session_id: null, usd: r.costUsd, source: "engine" })
+      if (r.error) throw new Error(r.error)
       const out = r.output as { answer?: unknown; proposals?: unknown }
       const answer = typeof out?.answer === "string" ? out.answer.trim() : ""
       if (!answer) throw new Error("the model returned an empty answer")
@@ -397,16 +405,15 @@ export const startAsk = (deps: AskDeps, text: string, channel: string): { id: nu
         if (!p) continue
         try { toActions(p, deps); proposals.push({ ...p, status: "open" }) } catch (e) { proposals.push({ ...p, status: "failed", result: e instanceof Error ? e.message : String(e) }) }
       }
-      store.chatFinish(id, { text: answer, status: "done", proposals, cost_usd: r.costUsd })
-      if (r.costUsd > 0) store.charge({ at: deps.now(), role: "assistant", department: "executive", project: null, session_id: null, usd: r.costUsd, source: "engine" })
+      store.chatFinish(id, { text: answer, status: "done", proposals, cost_usd })
     } catch (e) {
       const why = (e instanceof Error ? e.message : String(e)).slice(0, 300)
       deps.log?.(`ask (${who.engine.id}:${who.assignment.model}): ${why}`)
-      store.chatFinish(id, { text: config.company.language === "ko" ? `답하지 못했습니다: ${why}` : `Could not answer: ${why}`, status: "failed" })
+      store.chatFinish(id, { text: config.company.language === "ko" ? `답하지 못했습니다: ${why}` : `Could not answer: ${why}`, status: "failed", cost_usd })
     }
     return store.chatMessage(id) as ChatRow
   })()
-  return { id, done }
+  return { id, done, cap, engine: who.engine.id }
 }
 
 /** Confirm (or dismiss) one proposal of an answer. Applying runs the same action the dashboard would. */

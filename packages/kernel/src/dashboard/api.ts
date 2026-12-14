@@ -5,19 +5,25 @@
  */
 import { readSessionEvents } from "../supervisor/journal.ts"
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
-import { assignmentFor, CompanyConfig, type EngineId, type RoleKind, ROLE_KINDS, type Tier } from "../config/company.ts"
+import { assignmentFor, CompanyConfig, ENGINE_IDS, type EngineId, type RoleKind, ROLE_KINDS, type Tier } from "../config/company.ts"
+import { assertSettled, commitOperatorFile, revision, type SaveConfig } from "../config/commit.ts"
 import { budgetMode, durationMs } from "../config/company.ts"
-import { codexClientGap, codexModels, formatAssignment, parseAssignment, withTablePrice } from "../config/models.ts"
+import { agyModels, codexClientGap, codexModels, discoverAgyModels, EXAMPLE_PRICES, formatAssignment, parseAssignment, readCodexCachedModels, withTablePrice } from "../config/models.ts"
 import { checkLatest, ClientError, type ClientDeps, type ClientState, clientState, liveClientDeps, readLatest, revertClient, updateClient, updateFor } from "../engine/client.ts"
-import { addProject, openTicketsFor, parseVerify, type ProjectClass, ProjectError, removeProject, renderVerify, setProject, setShares } from "../config/projects.ts"
-import { graduationCheck } from "../policy/graduation.ts"
+import { addProject, projectPaused, openTicketsFor, parseVerify, type ProjectClass, ProjectError, removeProject, renderVerify, setProject, setShares } from "../config/projects.ts"
+import { auditRound, finishAudit, grade, graduation, handoffEvent, promote } from "../supervisor/audit.ts"
+import { monthStart } from "../policy/envelopes.ts"
+import { effectiveTier } from "../policy/tiers.ts"
+import { swarmCaptions, swarmReport } from "../supervisor/swarm.ts"
+import { deliveredDocument } from "../supervisor/documents.ts"
 import type { Level } from "../schema/interrupts.ts"
+import { supervisorPid } from "../store/ownership.ts"
 import { type ChatRow, statementHash, Store, type Ticket } from "../store/store.ts"
-import { clear as clearInterrupt, raise as raiseInterrupt, readControl } from "../supervisor/control.ts"
-import { OUTCOME_UNKNOWN, undoAction } from "../supervisor/executors.ts"
+import { clear as clearInterrupt, raise as raiseInterrupt, activeControl } from "../supervisor/control.ts"
+import { decideInbox, expiresAt, manualMaximum, rollback, undoOnReject } from "../supervisor/decisions.ts"
 import { latestReleaseTag } from "../supervisor/org.ts"
 import { idleWakeMs, Supervisor, WORK_WAKE_MS } from "../supervisor/supervisor.ts"
 import { defaultBranch } from "../supervisor/worktrees.ts"
@@ -41,11 +47,13 @@ export interface DashboardContext {
   /** The live supervisor when the dashboard runs inside `holdco supervise`; releases go through it. */
   readonly supervisor?: Supervisor
   /** Writes `company.yaml` and commits (promotions). */
-  readonly saveConfig: (config: CompanyConfig, message: string) => void
+  readonly saveConfig: SaveConfig
   /** D82: who answers the Operator's chat. Defaults to the supervisor; tests pass their own. */
   readonly assistant?: Assistant
   /** The Codex client version this company runs; read from its node_modules when not given. */
   readonly codexClient?: () => string | undefined
+  /** Dynamically discovered model ids per engine (Codex models_cache / `agy models`); tests pass their own. */
+  readonly discoverModels?: (engine: EngineId) => ReadonlyArray<string>
   /** How engine clients are looked up, installed and verified (engine/client.ts); tests pass their own. */
   readonly clientDeps?: ClientDeps
 }
@@ -69,24 +77,6 @@ export const chat = (ctx: DashboardContext, after: number): { messages: Array<Ch
   return { messages, busy: ctx.store.chatSince(epoch, 400).some((m) => m.status === "pending"), available: (ctx.assistant ?? ctx.supervisor) !== undefined, epoch }
 }
 
-const supervisorAlive = (root: string): { alive: boolean; pid: number } => {
-  const lock = NodePath.join(root, ".holdco", "supervisor.pid")
-  try {
-    const pid = Number(readFileSync(lock, "utf8"))
-    return { alive: pid > 0 && spawnSync("kill", ["-0", String(pid)]).status === 0, pid }
-  } catch {
-    return { alive: false, pid: 0 }
-  }
-}
-
-const monthStart = (config: CompanyConfig, now: number): number => {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone: config.company.timezone, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", hour12: false }).formatToParts(new Date(now))
-  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0)
-  const local = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"))
-  const offset = Math.round((local - now) / 900_000) * 900_000
-  return Date.UTC(get("year"), get("month") - 1, 1) - offset
-}
-
 /** Each engine's client for a company, read from disk once and again after an update or a revert. */
 const clientCache = new Map<string, Partial<Record<EngineId, ClientState>>>()
 const clientOfEngine = (ctx: DashboardContext, id: EngineId): ClientState => {
@@ -97,19 +87,23 @@ const clientOfEngine = (ctx: DashboardContext, id: EngineId): ClientState => {
 /** The Codex client version this company runs: what decides which Codex models can be assigned. */
 const clientOf = (ctx: DashboardContext): string | undefined => (ctx.codexClient ? ctx.codexClient() : clientOfEngine(ctx, "codex").version)
 
+/** Live/cached subscription models discovered for an engine (never throws). */
+const discoveredModels = (ctx: DashboardContext, engine: EngineId): ReadonlyArray<string> => {
+  if (ctx.discoverModels) return ctx.discoverModels(engine)
+  const fromSup = ctx.supervisor?.modelsFor(engine)
+  if (fromSup && fromSup.length > 0) return fromSup
+  if (engine === "codex") return readCodexCachedModels(process.env)
+  if (engine === "agy") return discoverAgyModels(process.env)
+  return []
+}
+
 const projectRepo = (ctx: DashboardContext, t: Pick<Ticket, "project">): string => {
   const p = ctx.config().projects.find((x) => x.id === t.project)
   return p ? (NodePath.isAbsolute(p.path) ? p.path : NodePath.resolve(ctx.root, p.path)) : ctx.root
 }
 
-/** The blind sample: recent verdicts the Operator has not graded, low-confidence first. */
 export const auditSample = (ctx: DashboardContext): Array<Ticket> => {
-  const now = ctx.now()
-  const labeled = ctx.store.labeledTicketIds()
-  const since = now - 14 * DAY
-  const cands = ctx.store.allTickets().filter((t) => t.updated_at >= since && ctx.store.verdictFor(t.id) && !labeled.has(t.id))
-  const low = cands.filter((t) => ctx.store.verdictFor(t.id)?.confidence === "low")
-  return [...low, ...cands.filter((t) => !low.includes(t))].slice(0, ctx.config().policy.audit.weekly_sample)
+  return auditRound(ctx.store, ctx.config(), ctx.now()).remaining
 }
 
 export const snapshot = (ctx: DashboardContext) => {
@@ -117,25 +111,18 @@ export const snapshot = (ctx: DashboardContext) => {
   const store = ctx.store
   const now = ctx.now()
   const month = monthStart(config, now)
-  const sup = supervisorAlive(ctx.root)
+  const pid = supervisorPid(ctx.root)
   let release = "r0"
   try {
     release = latestReleaseTag(ctx.root)
   } catch {}
-  const interrupts = (() => {
-    try {
-      return readControl(ctx.root)
-    } catch {
-      return []
-    }
-  })()
+  const interrupts = activeControl(ctx.root)
   const timeout = durationMs(config.policy.inbox.timeout)
   const inbox = store.inboxOpen().map((i) => {
     const t = i.ticket_id ? store.ticket(i.ticket_id) : undefined
     const v = i.ticket_id ? store.verdictFor(i.ticket_id) : undefined
     const p = i.ticket_id ? store.proposal(i.ticket_id) : undefined
-    const expiresAt = ["issue", "graduation", "manual_action"].includes(i.kind) ? null : i.created_at + timeout
-    return { ...i, expires_at: expiresAt, ticket: t ? { id: t.id, title: t.title, department: t.department, project: t.project, action: t.action, branch: t.branch, goal: t.goal, state: t.state } : null, verdict: v ? { verdict: v.verdict, overall: v.overall, confidence: v.confidence, summary: (JSON.parse(v.payload) as { summary?: string }).summary ?? "" } : null, proposal: p?.proposal ?? null, review: p?.review ?? null }
+    return { ...i, expires_at: expiresAt(i, config), undo_on_reject: undoOnReject(store.recoveryLog(i)), needs_receipt: manualMaximum(i) !== undefined, ticket: t ? { id: t.id, title: t.title, department: t.department, project: t.project, action: t.action, branch: t.branch, goal: t.goal, state: t.state } : null, verdict: v ? { verdict: v.verdict, overall: v.overall, confidence: v.confidence, summary: (JSON.parse(v.payload) as { summary?: string }).summary ?? "" } : null, proposal: p?.proposal ?? null, review: p?.review ?? null }
   })
   const progress = new Map(allProgress(store, config).map((g) => [g.project, g]))
   const tickets = store.allTickets().map((t) => ({ ...t, verdict: store.verdictFor(t.id)?.verdict ?? null, cost: store.sessionsForTicket(t.id).reduce((a, s) => a + s.cost_usd, 0) }))
@@ -154,7 +141,7 @@ export const snapshot = (ctx: DashboardContext) => {
     return { day: new Date(dayStart).toISOString().slice(5, 10), usd: store.spentAll(dayStart) - store.spentAll(dayStart + DAY) }
   })
   const labels = store.labels()
-  const sample = auditSample(ctx)
+  const audit = auditRound(store, config, now)
   // What every open ticket waits on, and when that is expected to move — the answer to "what is it doing?"
   const lastCeo = Number(store.getMeta("job:ceo") ?? 0)
   const ceoCycleMs = durationMs(config.policy.executive.ceo_cycle)
@@ -169,7 +156,7 @@ export const snapshot = (ctx: DashboardContext) => {
     const stall = stallRaw ? (JSON.parse(stallRaw) as { since: number; reason: string; owner: "operator" | "kernel" }) : null
     const w = (on: string, eta: number | null = null, detail: string | null = null) => ({ ticket_id: t.id, title: t.title, state: t.state, on, eta, detail, stall: stall && stall.owner === "kernel" ? { since: stall.since, reason: stall.reason } : null })
     if (live) return w("session", null, live.role)
-    if (t.project && ["triaged", "rejected", "ready_for_verification"].includes(t.state) && config.projects.find((p) => p.id === t.project)?.paused) return w("project_paused", null, t.project)
+    if (["triaged", "rejected", "ready_for_verification", "verified", "awaiting_approval"].includes(t.state) && projectPaused(config, t) && !store.ticketRunning(t.id)) return w("project_paused", null, t.project)
     if (t.not_before !== null && t.not_before > now && ["triaged", "rejected", "ready_for_verification"].includes(t.state)) return w("retry", t.not_before, `attempt ${t.attempts + 1}`) // D94
     // D98: the engine this ticket's next session runs on is waiting out a fault
     if (["triaged", "rejected", "ready_for_verification"].includes(t.state)) {
@@ -194,28 +181,23 @@ export const snapshot = (ctx: DashboardContext) => {
       default: return w("kernel")
     }
   })
-  function inboxExpiry(ticketId: string): number | null { const item = store.inboxOpen().find((i) => i.ticket_id === ticketId); return item ? item.created_at + timeout : null }
-  const lastAudit = store.lastAuditAt() ?? null
+  function inboxExpiry(ticketId: string): number | null { return inbox.find((i) => i.ticket_id === ticketId)?.expires_at ?? null }
+  const swarms = swarmReport(store, now)
   const quality = config.actions.map((a) => {
-    const ls = store.labels(a.id)
-    const agreed = ls.filter((l) => l.agreement === 1).length
-    const demotions = store.demotions(a.id)
-    const g = graduationCheck(config, a.id, { labels: ls.map((l) => ({ agreement: l.agreement === 1, at: l.at })), rollbacks: store.rollbacksSince(a.id, now - 90 * DAY), canaryMisses: demotions, frozen: interrupts.some((i) => i.level === "L3") })
-    const order: ReadonlyArray<Tier> = ["T0", "T1", "T2", "T3"]
-    const effective = order[Math.min(3, order.indexOf(a.tier) + demotions)] as Tier
+    const g = graduation(store, config, a.id, now, interrupts)
+    const { labels: ls, demotions } = g
+    const agreed = ls.filter((l) => l.agreement).length
+    const effective = effectiveTier(config, a.id, demotions)
     return { id: a.id, department: a.department, tier: a.tier, effective, graduation: a.graduation, labels: ls.length, agreement: ls.length ? agreed / ls.length : null, demotions, eligible: g.eligible, proposedTier: g.proposedTier ?? null, reasons: g.reasons, verdicts: store.verdictsSince(now - 30 * DAY).filter((v) => store.ticket(v.ticket_id)?.action === a.id).length }
   })
   const candidate = store.candidate()
   const candidateView = candidate
     ? (() => {
-        const onCandidate = store.sessionsOnRelease(candidate.tag, candidate.at)
-        const onRelease = store.sessionsOnRelease(release, candidate.at)
-        const rate = (sessions: ReadonlyArray<{ ticket_id: string }>) => {
-          const ids = new Set(sessions.map((s) => s.ticket_id))
-          const vs = store.verdictsSince(candidate.at).filter((v) => ids.has(v.ticket_id))
-          return vs.length === 0 ? null : vs.filter((v) => v.verdict === "reject").length / vs.length
-        }
-        return { ...candidate, replay: store.getMeta(`replay:${candidate.tag}`) ?? null, replays: store.replays(candidate.tag), canary_sessions: onCandidate.length, canary_reject_rate: rate(onCandidate), baseline_sessions: onRelease.length, baseline_reject_rate: rate(onRelease) }
+        const test = store.canarySample(candidate.tag, candidate.at)
+        const baseline = store.canarySample(release, candidate.at)
+        return { ...candidate, replay: store.getMeta(`replay:${candidate.tag}`) ?? null, replays: store.replays(candidate.tag),
+          canary_sessions: test.sessions, canary_reject_rate: test.reject_rate,
+          baseline_sessions: baseline.sessions, baseline_reject_rate: baseline.reject_rate }
       })()
     : null
   const releases = store.db.query<{ tag: string; at: number; watch_until: number; changes: string; status: string; promoted_to: string | null }, []>("SELECT tag, at, watch_until, changes, status, promoted_to FROM releases ORDER BY at DESC LIMIT 20").all()
@@ -231,9 +213,16 @@ export const snapshot = (ctx: DashboardContext) => {
     roles: Object.fromEntries(ROLE_KINDS.filter((k) => config.roles[k]).map((k) => [k, formatAssignment(config.roles[k]!)])),
     by_department: Object.fromEntries(Object.entries(config.roles.by_department ?? {}).map(([d, a]) => [d, formatAssignment(a)])),
     engines: Object.keys(config.engines),
-    models: Object.fromEntries(Object.entries(config.engines).map(([id, e]) => [id, id === "codex" ? codexModels((e as { prices?: Record<string, unknown> }).prices ?? {}) : ["opus", "sonnet", "haiku", "fable"]])),
+    models: Object.fromEntries(Object.entries(config.engines).map(([id, e]) => [
+      id,
+      id === "codex"
+        ? codexModels((e as { prices?: Record<string, unknown> }).prices ?? {}, discoveredModels(ctx, "codex"))
+        : id === "agy"
+          ? agyModels(discoveredModels(ctx, "agy"), Object.keys((e as { prices?: Record<string, unknown> }).prices ?? {}))
+          : ["opus", "sonnet", "haiku", "fable"],
+    ])),
     // a model the installed Codex client is too old for is listed with the reason, and refused on choosing it
-    unavailable: config.engines.codex ? Object.fromEntries(codexModels(config.engines.codex.prices).flatMap((m) => { const gap = codexClientGap(m, clientOf(ctx)); return gap === undefined ? [] : [[`codex:${m}`, gap]] })) : {},
+    unavailable: config.engines.codex ? Object.fromEntries(codexModels(config.engines.codex.prices, discoveredModels(ctx, "codex")).flatMap((m) => { const gap = codexClientGap(m, clientOf(ctx)); return gap === undefined ? [] : [[`codex:${m}`, gap]] })) : {},
   }
   const latest = readLatest(ctx.root)
   const engine_clients = {
@@ -242,17 +231,27 @@ export const snapshot = (ctx: DashboardContext) => {
       const c = clientOfEngine(ctx, id)
       return { engine: id, package: c.package, version: c.version ?? null, from: c.from, shipped: c.shipped ?? null, unverified: c.unverified ?? null, latest: latest?.latest[id] ?? null, update: updateFor(c, latest) ?? null, error: latest?.errors[id] ?? null, fault: faultRow(readBreaker(store, id)) }
     }),
+    available: ENGINE_IDS.filter((id) => !config.engines[id]),
   }
   const strategyPath = NodePath.join(ctx.root, "governance", "strategy.md")
+  const strategy = existsSync(strategyPath) ? readFileSync(strategyPath, "utf8") : ""
   const settings = {
-    strategy: existsSync(strategyPath) ? readFileSync(strategyPath, "utf8") : "",
+    revision: revision(JSON.stringify(config)), strategy, strategy_revision: revision(strategy),
     budget: { monthly_usd: config.budget.monthly_usd, session_max_usd: config.budget.session_max_usd },
     inbox: config.policy.inbox,
     audit_weekly_sample: config.policy.audit.weekly_sample,
     runtime: { tick: config.runtime.tick, max_concurrent_sessions: config.runtime.max_concurrent_sessions, max_attempts: config.runtime.max_attempts },
     actions: config.actions.map((a) => ({ id: a.id, department: a.department, tier: a.tier })),
   }
-  const actions = store.db.query<{ id: number; at: number; ticket_id: string | null; action: string; effective_tier: string; rolled_back: number; undo: string }, []>("SELECT id, at, ticket_id, action, effective_tier, rolled_back, undo FROM action_log ORDER BY at DESC LIMIT 30").all().map((a) => ({ ...a, undoable: (() => { try { return Object.keys(JSON.parse(a.undo) as object).length > 0 } catch { return false } })() }))
+  const recovering = new Set(inbox.filter((i) => i.kind === "recovery").map((i) => i.payload["action_log"]))
+  const actions = store.db.query<{ id: number; at: number; ticket_id: string | null; action: string; effective_tier: string; rolled_back: number; undo_kind: string | null; status: string; reserved_usd: number | null; actual_usd: number | null; refunded_usd: number | null; receipt_issue: string | null }, []>(`
+    SELECT a.id, a.at, a.ticket_id, a.action, a.effective_tier, a.rolled_back, a.status, json_extract(a.undo, '$.kind') AS undo_kind,
+      c.max_usd AS reserved_usd, c.actual_usd, r.actual_usd AS refunded_usd, COALESCE(r.issue, c.issue) AS receipt_issue
+    FROM action_log a LEFT JOIN receipts c ON c.log_id=a.id AND c.kind='charge'
+    LEFT JOIN receipts r ON r.log_id=a.id AND r.kind='refund' ORDER BY a.at DESC, a.id DESC LIMIT 30
+  `).all().map(({ status, undo_kind, ...a }) => ({
+    ...a, undoable: status === "done" && !a.rolled_back && !recovering.has(a.id) && (undo_kind === "executor-undo" || undo_kind === "revert-merge" || undo_kind === "withdraw-document"),
+  }))
   return {
     now,
     company: { name: config.company.name, mission: config.company.mission, timezone: config.company.timezone, language: config.company.language ?? "en", preset: undefined },
@@ -263,14 +262,15 @@ export const snapshot = (ctx: DashboardContext) => {
       ...activity.map((e) => e.note),
       ...waiting.map((w) => w.title),
       ...done24h.map((t) => t.title),
-      ...sample.map((t) => t.title),
+      ...audit.remaining.map((t) => t.title),
+      ...swarmCaptions(swarms),
     ]),
-    supervisor: { alive: sup.alive, pid: sup.pid, release, candidate: candidate?.tag ?? null, boot_at: Number(store.getMeta("boot_at") ?? 0) || null, build: buildLabel(), restart_pending: pendingRestart() ?? null },
+    supervisor: { alive: pid > 0, pid, release, candidate: candidate?.tag ?? null, boot_at: Number(store.getMeta("boot_at") ?? 0) || null, build: buildLabel(), restart_pending: pendingRestart() ?? null },
     interrupts,
     roles: Object.fromEntries(Object.entries(config.roles).filter(([k]) => k !== "by_department").map(([k, v]) => [k, v])),
     departments: config.modules.departments,
     executive: config.modules.executive,
-    quotas: (Object.keys(config.engines) as Array<"claude" | "codex">).flatMap((id) => {
+    quotas: (Object.keys(config.engines) as Array<EngineId>).flatMap((id) => {
       const q = readQuota(store, id)
       if (!q) return []
       const v = quotaVerdict(q, quotaPolicy(config), now)
@@ -286,9 +286,10 @@ export const snapshot = (ctx: DashboardContext) => {
     tickets,
     running,
     sessions: recentSessions,
-    budget: { mode: budgetMode(config), monthly: config.budget.monthly_usd, session_max: config.budget.session_max_usd, spent_month: spentMonth, spent_today: store.spentAll(now - DAY), shares, daily: dailySpend },
-    audit: { weekly_sample: config.policy.audit.weekly_sample, sample: sample.map((t) => ({ id: t.id, title: t.title, department: t.department, action: t.action, branch: t.branch, confidence: store.verdictFor(t.id)?.confidence ?? null })), labels_total: labels.length, agreement: labels.length ? labels.filter((l) => l.agreement === 1).length / labels.length : null, last_audit_at: lastAudit, due: lastAudit === null || now - lastAudit > 7 * DAY, freeze_after_missed: config.policy.audit.freeze_after_missed, recent_labels: store.labelRows().slice(0, 20) },
+    budget: { mode: budgetMode(config), reserved: ctx.supervisor?.reservedUsd() ?? null, translation_24h: store.translationSpend(now - DAY), monthly: config.budget.monthly_usd, session_max: config.budget.session_max_usd, spent_month: spentMonth, spent_today: store.spentAll(now - DAY), shares, daily: dailySpend },
+    audit: { weekly_sample: config.policy.audit.weekly_sample, graded: audit.graded, sample: audit.remaining.map((t) => ({ id: t.id, title: t.title, department: t.department, action: t.action, branch: t.branch })), labels_total: labels.length, agreement: labels.length ? labels.filter((l) => l.agreement === 1).length / labels.length : null, last_audit_at: audit.last ?? null, due: audit.due, freeze_after_missed: config.policy.audit.freeze_after_missed, recent_labels: store.labelRows().slice(0, 20) },
     quality,
+    swarms,
     graduation_policy: config.policy.graduation,
     release_policy: config.policy.release,
     candidate: candidateView,
@@ -298,14 +299,13 @@ export const snapshot = (ctx: DashboardContext) => {
     done_24h: done24h.map((t) => ({ id: t.id, title: t.title, department: t.department, cost: t.cost })),
     waiting,
     // When the CEO next runs: its cycle, or — with nothing open — the idle wake (backoff from 5 min), whichever is first.
-    next_ceo_at: config.modules.executive === "none" ? null : waiting.length === 0 && running.length === 0 ? Math.min(lastCeo + ceoCycleMs, lastCeo + idleWakeMs(Number(store.getMeta("ceo_idle_streak") ?? 0))) : lastCeo + ceoCycleMs,
+    next_ceo_at: config.modules.executive === "none" ? null : !store.getMeta("ceo:reviewed") && waiting.length === 0 && running.length === 0 ? Math.min(lastCeo + ceoCycleMs, lastCeo + idleWakeMs(Number(store.getMeta("ceo_idle_streak") ?? 0))) : lastCeo + ceoCycleMs,
     org,
     engine_clients,
     settings,
   }
 }
 
-/** Files a branch changed versus its base, and one file's content at the branch head (the deliverables viewer). */
 /** The live feed: the session's journal after line `after`, with its current status from the store. */
 export const sessionEvents = (ctx: DashboardContext, id: string, after: number) => {
   if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new ActionError("not a session id")
@@ -315,12 +315,21 @@ export const sessionEvents = (ctx: DashboardContext, id: string, after: number) 
   return { session_id: id, running: row.ended_at === null, status: row.status ?? null, cost_usd: row.cost_usd, events: readSessionEvents(ctx.root, id, after), prompt: after < 0 && existsSync(promptFile) ? readFileSync(promptFile, "utf8").slice(0, 200_000) : null }
 }
 
+/** Show the submitted work after a verdict, even after main has absorbed it or the branch is gone. */
+const revisions = (ctx: DashboardContext, t: Ticket, repo: string) => {
+  const subject = ctx.store.subject(t.id)
+  if (subject?.base_sha && subject.commit_sha && t.state !== "in_progress" && t.state !== "triaged") {
+    return { base: subject.base_sha, head: subject.commit_sha }
+  }
+  return { base: t.department === "improvement" ? latestReleaseTag(ctx.root) : defaultBranch(repo), head: t.branch }
+}
+
 export const ticketFiles = (ctx: DashboardContext, id: string): { base: string; files: Array<{ path: string; status: string }> } => {
   const t = ctx.store.ticket(id)
   if (!t?.branch) return { base: "", files: [] }
   const repo = projectRepo(ctx, t)
-  const base = t.department === "improvement" ? latestReleaseTag(ctx.root) : defaultBranch(repo)
-  const r = spawnSync("git", ["diff", "--name-status", `${base}...${t.branch}`], { cwd: repo, encoding: "utf8" })
+  const { base, head } = revisions(ctx, t, repo)
+  const r = spawnSync("git", ["diff", "--name-status", `${base}...${head}`], { cwd: repo, encoding: "utf8" })
   const files = r.status === 0 ? r.stdout.split("\n").filter(Boolean).map((l) => { const [status, ...rest] = l.split("\t"); return { status: status ?? "M", path: rest.at(-1) ?? "" } }) : []
   return { base, files }
 }
@@ -329,7 +338,8 @@ export const ticketFile = (ctx: DashboardContext, id: string, path: string): { p
   if (!t?.branch) throw new ActionError("no branch")
   if (path.includes("..") || path.startsWith("/")) throw new ActionError("bad path")
   const repo = projectRepo(ctx, t)
-  const r = spawnSync("git", ["show", `${t.branch}:${path}`], { cwd: repo, maxBuffer: 8 * 1024 * 1024 })
+  const { head } = revisions(ctx, t, repo)
+  const r = spawnSync("git", ["show", `${head}:${path}`], { cwd: repo, maxBuffer: 8 * 1024 * 1024 })
   if (r.status !== 0) throw new ActionError(`cannot read ${path} at ${t.branch}`)
   const buf = r.stdout
   const binary = buf.subarray(0, 8000).includes(0)
@@ -341,15 +351,16 @@ export const ticketFile = (ctx: DashboardContext, id: string, path: string): { p
 const diffOf = (ctx: DashboardContext, t: Ticket): { base: string; stat: string; patch: string; truncated: boolean } | null => {
   if (!t.branch) return null
   const repo = projectRepo(ctx, t)
-  let base: string
+  let refs: ReturnType<typeof revisions>
   try {
-    base = t.department === "improvement" ? latestReleaseTag(ctx.root) : defaultBranch(repo)
+    refs = revisions(ctx, t, repo)
   } catch {
     return null
   }
-  const stat = spawnSync("git", ["diff", "--stat", `${base}...${t.branch}`], { cwd: repo, encoding: "utf8" })
+  const { base, head } = refs
+  const stat = spawnSync("git", ["diff", "--stat", `${base}...${head}`], { cwd: repo, encoding: "utf8" })
   if (stat.status !== 0) return null
-  const patch = spawnSync("git", ["diff", `${base}...${t.branch}`], { cwd: repo, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 })
+  const patch = spawnSync("git", ["diff", `${base}...${head}`], { cwd: repo, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 })
   const text = patch.stdout ?? ""
   const limit = 400_000
   return { base, stat: stat.stdout.trim(), patch: text.length > limit ? text.slice(0, limit) : text, truncated: text.length > limit }
@@ -361,13 +372,26 @@ export const ticketDetail = (ctx: DashboardContext, id: string, opts: { blind?: 
   if (!t) throw new ActionError(`ticket ${id} not found`)
   const v = ctx.store.verdictFor(id)
   const graded = ctx.store.labeledTicketIds().has(id)
-  const reveal = !opts.blind || graded
+  if (opts.blind && !graded) {
+    const handoff = handoffEvent(ctx.store, id)
+    const ticket: Ticket = {
+      ...t, state: "ready_for_verification", note: handoff?.note ?? null, approval_stage: null, interrupt_flag: null,
+      attempts: 0, lease_holder: null, lease_expires: null, window_closes_at: null, not_before: null,
+      end_kind: null, end_into: null, updated_at: handoff?.at ?? t.created_at,
+    }
+    return {
+      ticket, events: handoff ? [handoff] : [], sessions: [], document: null, verdict: null, verdict_hidden: Boolean(v),
+      proposal: null, label: null, comments: [], statement: statementHash(t), check_runs: [], diff: diffOf(ctx, t), cost: 0,
+      translations: translationsFor(ctx.store, ctx.config().company.language ?? "en", [t.title, t.goal, t.why, ticket.note, ...t.done_criteria]),
+    }
+  }
   return {
     ticket: t,
+    document: deliveredDocument(ctx.store, id),
     events: ctx.store.events(id),
     sessions: ctx.store.sessionsForTicket(id).map((s) => ({ ...s, report: s.report ? (JSON.parse(s.report) as unknown) : null })),
-    verdict: v && reveal ? { ...v, payload: JSON.parse(v.payload) as unknown } : null,
-    verdict_hidden: Boolean(v) && !reveal,
+    verdict: v ? { ...v, payload: JSON.parse(v.payload) as unknown } : null,
+    verdict_hidden: false,
     proposal: (() => { const p = ctx.store.proposal(id); return p ? { ...p, review: p.review ?? null } : null })(), // JSON has no undefined: a proposal without a review yet carries null
     label: ctx.store.labelRows().find((l) => l.ticket_id === id) ?? null,
     comments: ctx.store.comments(id),
@@ -375,7 +399,7 @@ export const ticketDetail = (ctx: DashboardContext, id: string, opts: { blind?: 
     check_runs: ctx.store.checkRuns(id).map(({ ticket_id: _t, tail: _o, ...r }) => r),
     diff: diffOf(ctx, t),
     cost: ctx.store.sessionsForTicket(id).reduce((a, s) => a + s.cost_usd, 0),
-    translations: translationsFor(ctx.store, ctx.config().company.language ?? "en", [t.title, t.goal, t.why, t.note, ...t.done_criteria, ...ctx.store.events(id).map((e) => e.note), ...ctx.store.comments(id).map((c) => c.body), v && reveal ? (JSON.parse(v.payload) as { summary?: string }).summary : null]),
+    translations: translationsFor(ctx.store, ctx.config().company.language ?? "en", [t.title, t.goal, t.why, t.note, ...t.done_criteria, ...ctx.store.events(id).map((e) => e.note), ...ctx.store.comments(id).map((c) => c.body), v ? (JSON.parse(v.payload) as { summary?: string }).summary : null]),
   }
 }
 
@@ -385,7 +409,7 @@ const ephemeralSupervisor = (ctx: DashboardContext) =>
   new Supervisor({ companyRoot: ctx.root, config: ctx.config(), engines: new Map(), store: ctx.store, now: ctx.now, notifier: { send: async () => {}, heartbeat: async () => {} }, log: () => {} })
 
 export type Action =
-  | { kind: "inbox"; id: number; decision: "approved" | "rejected"; note?: string }
+  | { kind: "inbox"; id: number; decision: "approved" | "rejected"; note?: string; receipt?: { id: string; amount_usd: number } }
   | { kind: "unblock"; id: string; note: string }
   | { kind: "decline"; id: string; note?: string }
   | { kind: "grade"; id: string; verdict: "approve" | "reject"; note?: string }
@@ -408,63 +432,31 @@ export type Action =
   | { kind: "ticket_create"; department: string; title: string; goal?: string; why?: string; criteria?: ReadonlyArray<string>; project?: string | null; action?: string | null; priority?: number; milestone?: number | null }
   | { kind: "ticket_edit"; milestone?: number | null; id: string; title?: string; goal?: string; why?: string; criteria?: ReadonlyArray<string>; priority?: number; action?: string | null; project?: string | null; department?: string }
   | { kind: "comment"; id: string; body: string }
-  | { kind: "role_set"; role: string; assignment: string }
+  | { kind: "role_set"; revision: string; role: string; assignment: string }
   | { kind: "engine_check" }
+  | { kind: "engine_enable"; engine: EngineId }
   | { kind: "engine_update"; engine: EngineId; version?: string }
   | { kind: "engine_revert"; engine: EngineId }
   | { kind: "engine_resume"; engine: EngineId }
-  | { kind: "project_add"; path: string; id?: string; class?: ProjectClass; share?: number; verify?: string; create?: boolean }
-  | { kind: "project_set"; id: string; share?: number; class?: ProjectClass; verify?: string; kill_criteria?: string | null; min_tier?: Tier | null }
-  | { kind: "project_shares"; shares: Readonly<Record<string, number>> }
-  | { kind: "project_remove"; id: string; force?: boolean }
-  | { kind: "settings"; strategy?: string; budget?: { monthly_usd?: number; session_max_usd?: number }; inbox?: { timeout?: string; batch_at?: string }; audit_weekly_sample?: number; runtime?: { max_concurrent_sessions?: number; max_attempts?: number } }
+  | { kind: "project_add"; revision: string; path: string; id?: string; class?: ProjectClass; share?: number; verify?: string; create?: boolean }
+  | { kind: "project_set"; revision: string; id: string; share?: number; class?: ProjectClass; verify?: string; kill_criteria?: string | null; min_tier?: Tier | null }
+  | { kind: "project_shares"; revision: string; shares: Readonly<Record<string, number>> }
+  | { kind: "project_remove"; revision: string; id: string; force?: boolean }
+  | { kind: "strategy"; revision: string; strategy: string }
+  | { kind: "settings"; revision: string; budget?: { monthly_usd?: number; session_max_usd?: number }; inbox?: { timeout?: string; batch_at?: string }; audit_weekly_sample?: number; runtime?: { max_concurrent_sessions?: number; max_attempts?: number } }
 
 export const act = async (ctx: DashboardContext, a: Action): Promise<Record<string, unknown>> => {
   const now = ctx.now()
   const store = ctx.store
+  const forEdit = (expected: string) => {
+    assertSettled(ctx.root)
+    const config = ctx.config()
+    if (revision(JSON.stringify(config)) !== expected) throw new ActionError("company.yaml changed. Reload before saving.")
+    return config
+  }
   switch (a.kind) {
-    case "inbox": {
-      const item = store.inboxItem(a.id)
-      if (!item || item.status !== "open") throw new ActionError(`inbox #${a.id} is not open`)
-      // D85: an unknown outcome is decided and its ticket settled together (approve = done, reject = declined), never re-run
-      if (store.isUnknownOutcomeItem(item)) {
-        try { store.decideUnknownOutcome(a.id, a.decision, a.note ?? (a.decision === "approved" ? "recovery verified by the Operator" : "declined from the dashboard"), now) } catch (e) { throw new ActionError(e instanceof Error ? e.message : String(e)) }
-        return { ok: true }
-      }
-      if (!store.inboxDecide(a.id, a.decision, a.note ?? (a.decision === "approved" ? "approved from the dashboard" : "rejected from the dashboard"), now)) throw new ActionError(`inbox #${a.id} was decided by someone else`)
-      if ((item.kind === "blocked" || item.kind === "triage") && item.ticket_id) {
-        const t = store.ticket(item.ticket_id)
-        if (t && (t.state === "blocked" || t.state === "new")) store.transition(t.id, a.decision === "approved" ? "triaged" : "declined", "operator", a.note ?? `${a.decision} from the dashboard`, now, a.decision === "approved" ? {} : { end_kind: t.end_kind ?? "rejected" })
-      }
-      if (item.kind === "graduation" && a.decision === "approved" && typeof item.payload["action"] === "string") return act(ctx, { kind: "promote", action: item.payload["action"] })
-      if (item.kind === "recovery" && item.ticket_id) {
-        // D68: the action ran but its postcheck failed. Approve = you verified the effect is fine → the ticket is
-        // done; reject = roll it back with the undo the kernel preserved (the latest action logged for the ticket).
-        const t = store.ticket(item.ticket_id)
-        if (t && t.state === "blocked") {
-          if (a.decision === "approved") store.transition(t.id, "done", "operator", a.note ?? "recovery verified by the Operator", now)
-          else {
-            // the item names its action-log row (D85); older items fall back to the ticket's latest row
-            const named = typeof item.payload["action_log"] === "number" ? store.actionLog(item.payload["action_log"]) : undefined
-            const last = named ?? store.actionsSince(0).filter((x) => x.ticket_id === t.id).sort((x, y) => y.at - x.at || y.id - x.id)[0]
-            const log = last ? store.actionLog(last.id) : undefined
-            const undoable = (() => { try { return log !== undefined && !log.rolled_back && Object.keys(JSON.parse(log.undo) as object).length > 0 } catch { return false } })()
-            if (log && undoable) {
-              let r: Record<string, unknown>
-              try { r = await act(ctx, { kind: "rollback", id: log.id, note: a.note ?? "rolled back from the recovery item" }) } catch (e) {
-                // the undo failed: the effect is still live, so the ticket stays blocked and the decision is put back in the inbox
-                store.inboxAdd("recovery", t.id, { ...item.payload, note: `rollback failed: ${e instanceof ActionError ? e.message : String(e)} — fix it by hand, then approve (done) or reject (retry the undo)` }, now, "urgent")
-                throw e
-              }
-              store.transition(t.id, "rolled_back", "operator", a.note ?? "rolled back after a failed postcheck", now)
-              return r
-            }
-            store.transition(t.id, "declined", "operator", a.note ?? (t.note?.startsWith(OUTCOME_UNKNOWN) ? "declined: the outcome was unknown and nothing is re-run" : "declined after a failed postcheck (no undo available)"), now)
-          }
-        }
-      }
-      return { ok: true }
-    }
+    case "inbox":
+      return { ok: true, ...await decideInbox(ctx, a.id, a.decision, a.note ?? `${a.decision} by the Operator`, now, a.receipt) }
     case "unblock": {
       const t = store.ticket(a.id)
       if (!t) throw new ActionError(`ticket ${a.id} not found`)
@@ -476,18 +468,12 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       store.transition(a.id, "declined", "operator", a.note ?? "declined from the dashboard", now)
       return { ok: true }
     }
-    case "grade": {
-      const t = store.ticket(a.id)
-      const v = store.verdictFor(a.id)
-      if (!t || !v) throw new ActionError("ticket or verdict not found")
-      if (store.labeledTicketIds().has(a.id)) throw new ActionError(`${a.id} is already graded`)
-      store.addLabel({ ticket_id: a.id, action: t.action, at: now, agreement: v.verdict === a.verdict, operator_verdict: a.verdict, ...(a.note ? { note: a.note } : {}) })
-      return { ok: true, judge: v.verdict, agreement: v.verdict === a.verdict, summary: (JSON.parse(v.payload) as { summary?: string }).summary ?? "" }
-    }
+    case "grade":
+      return { ok: true, ...grade(store, ctx.config(), now, a.id, a.verdict, a.note) }
     case "improve_now": {
       if (!ctx.supervisor) throw new ActionError("the supervisor is not running in this process; use holdco improve --now")
       if (!ctx.config().modules.improvement.enabled) throw new ActionError("Improvement is off in company.yaml")
-      ctx.supervisor.runImprovementNow(now)
+      if (!ctx.supervisor.runImprovementNow(now)) throw new ActionError("Improvement cannot start right now. Check interrupts, capacity and engine limits.")
       return { ok: true }
     }
     case "project_pause": {
@@ -497,7 +483,7 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       if (!cur) throw new ActionError(`no project '${a.id}'`)
       if ((cur.paused === true) === a.paused) return { ok: true }
       const { paused: _p, ...rest } = cur
-      ctx.saveConfig({ ...config, projects: config.projects.map((p) => (p.id === a.id ? (a.paused ? { ...rest, paused: true } : rest) : p)) }, `project ${a.paused ? "pause" : "resume"} ${a.id}`)
+      ctx.saveConfig({ ...config, projects: config.projects.map((p) => (p.id === a.id ? (a.paused ? { ...rest, paused: true } : rest) : p)) }, `project ${a.paused ? "pause" : "resume"} ${a.id}`, config)
       return { ok: true }
     }
     case "milestone_add": {
@@ -538,8 +524,7 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       return { ok: true }
     }
     case "audit_done": {
-      store.recordAudit(now, ctx.config().policy.audit.weekly_sample)
-      return { ok: true }
+      return { ok: true, graded: finishAudit(store, ctx.config(), now) }
     }
     case "interrupt": {
       raiseInterrupt(ctx.root, a.level, a.target, a.reason, now)
@@ -554,31 +539,20 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       const rc = store.candidate()
       const tag = sup.release(a.note ?? (rc ? `promoted ${rc.tag} from the dashboard` : "manual release from the dashboard"), now)
       if (!ctx.supervisor) await sup.stop()
-      if (!tag) throw new ActionError("release failed")
+      if (!tag) throw new ActionError("release refused. Check interrupts, pending replay or withdrawal, and Git.")
       return { ok: true, tag }
     }
     case "withdraw": {
       if (!store.candidate()) throw new ActionError("no candidate release")
       const sup = ctx.supervisor ?? ephemeralSupervisor(ctx)
-      sup.withdraw(a.note ?? "withdrawn from the dashboard", now)
+      const ok = sup.withdraw(a.note ?? "withdrawn from the dashboard", now)
       if (!ctx.supervisor) await sup.stop()
+      if (!ok) throw new ActionError("withdrawal pending. Check the organization working tree.")
       return { ok: true }
     }
-    case "rollback": {
-      const log = store.actionLog(a.id)
-      if (!log) throw new ActionError(`action-log ${a.id} not found`)
-      if (log.rolled_back) throw new ActionError("already rolled back")
-      const r = undoAction(JSON.parse(log.undo) as Record<string, unknown>, process.env)
-      if (!r.ok) throw new ActionError(`rollback failed: ${r.error}`)
-      store.markRolledBack(a.id)
-      if (log.ticket_id) {
-        const t = store.ticket(log.ticket_id)
-        if (t?.state === "done") store.transition(t.id, "rolled_back", "operator", a.note ?? "rolled back from the dashboard", now)
-        store.demote(log.action, "Operator rollback", now)
-        store.createTicket({ department: t?.department ?? "engineering", title: `Follow up rollback of ${log.ticket_id}`, goal: `Understand why ${log.ticket_id} had to be rolled back and fix it`, why: a.note ?? "Operator rollback", done_criteria: ["root cause written in the ticket", "fix verified"], opened_by: "operator", project: t?.project ?? null, state: "triaged", now })
-      }
+    case "rollback":
+      await rollback(ctx, a.id, a.note ?? "rolled back by the Operator", now)
       return { ok: true }
-    }
     case "ticket_create": {
       const config = ctx.config()
       const title = a.title.trim()
@@ -626,6 +600,22 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       clearBreaker(store, a.engine)
       return { ok: true, note: held ? `${a.engine}: sessions start again at the next tick` : `${a.engine} was not waiting` }
     }
+    case "engine_enable": {
+      const config = ctx.config()
+      if (config.engines[a.engine]) return { ok: true, note: `${a.engine} is already enabled` }
+      const codexHome = process.env["CODEX_HOME"] ?? NodePath.join(process.env["HOME"] ?? "", ".codex")
+      const codexLoggedIn = existsSync(NodePath.join(codexHome, "auth.json"))
+      const entry = a.engine === "agy"
+        ? { auth: "subscription" as const }
+        : a.engine === "claude"
+          ? { auth: "subscription" as const, auth_env: "ANTHROPIC_API_KEY" }
+          : { auth: (codexLoggedIn || !process.env["OPENAI_API_KEY"] ? "subscription" : "api_key") as "subscription" | "api_key", auth_env: "OPENAI_API_KEY", prices: { ...EXAMPLE_PRICES } }
+      const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, engines: { ...config.engines, [a.engine]: entry } })
+      if (Exit.isFailure(exit)) throw new ActionError(`refused: ${String(exit.cause).slice(0, 300)}`)
+      ctx.saveConfig(exit.value, `engines: enable ${a.engine}`, config)
+      clientCache.delete(ctx.root)
+      return { ok: true, note: `${a.engine} enabled (${entry.auth}); pick its models on the Organization page` }
+    }
     case "engine_check": {
       const latest = await checkLatest(ctx.root, Object.keys(ctx.config().engines) as Array<EngineId>, now, (ctx.clientDeps ?? liveClientDeps).lookup)
       return { ok: true, latest: latest.latest, errors: latest.errors }
@@ -645,9 +635,9 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       }
     }
     case "role_set": {
-      const config = ctx.config()
+      const config = forEdit(a.revision)
       const asg = parseAssignment(a.assignment)
-      if (!config.engines[asg.engine]) throw new ActionError(`engine '${asg.engine}' is not configured; run holdco models preset dual|codex first`)
+      if (!config.engines[asg.engine]) throw new ActionError(`engine '${asg.engine}' is not configured; enable it under Settings → Engines or run holdco engines enable ${asg.engine}`)
       const gap = asg.engine === "codex" ? codexClientGap(asg.model, clientOf(ctx)) : undefined
       if (gap !== undefined) throw new ActionError(gap)
       let roles: CompanyConfig["roles"]
@@ -656,40 +646,45 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
         if (!(ROLE_KINDS as ReadonlyArray<string>).includes(a.role)) throw new ActionError(`unknown role '${a.role}'`)
         roles = { ...config.roles, [a.role as RoleKind]: asg }
       }
-      const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines: withTablePrice(config.engines, asg) })
+      const discovered = asg.engine === "codex" ? discoveredModels(ctx, "codex") : []
+      const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, roles, engines: withTablePrice(config.engines, asg, discovered) })
       if (Exit.isFailure(exit)) throw new ActionError(`refused: ${String(exit.cause).split("\n").filter((l) => l.includes("may not") || l.includes("must") || l.includes("unknown") || l.includes("no price")).join("; ") || String(exit.cause).slice(0, 300)}`)
-      ctx.saveConfig(exit.value, `roles: ${a.role} → ${a.assignment}`)
+      ctx.saveConfig(exit.value, `roles: ${a.role} → ${a.assignment}`, config)
       return { ok: true }
     }
     case "project_add": case "project_set": case "project_shares": case "project_remove": {
       // D70: projects and their allocation change at any time; the rules live in config/projects.ts, shared with the CLI.
-      const config = ctx.config()
+      const config = forEdit(a.revision)
       const argv = (v: string | undefined) => (v === undefined ? undefined : parseVerify(v) ?? [])
       try {
         if (a.kind === "project_add") {
           const r = addProject(ctx.root, config, { path: a.path, ...(a.id ? { id: a.id } : {}), ...(a.class ? { class: a.class } : {}), ...(a.share !== undefined ? { share: a.share } : {}), ...(argv(a.verify)?.length ? { verify: argv(a.verify) as Array<string> } : {}), ...(a.create ? { create: true } : {}) })
-          ctx.saveConfig(r.config, `project add ${r.project.id}`)
+          ctx.saveConfig(r.config, `project add ${r.project.id}`, config)
           return { ok: true, id: r.project.id, ...(r.created ? { created: r.created } : {}) }
         }
         if (a.kind === "project_set") {
-          ctx.saveConfig(setProject(config, a.id, { ...(a.share !== undefined ? { share: a.share } : {}), ...(a.class ? { class: a.class } : {}), ...(a.verify !== undefined ? { verify: argv(a.verify) as Array<string> } : {}), ...(a.kill_criteria !== undefined ? { kill_criteria: a.kill_criteria } : {}), ...(a.min_tier !== undefined ? { min_tier: a.min_tier } : {}) }), `project set ${a.id}`)
+          ctx.saveConfig(setProject(config, a.id, { ...(a.share !== undefined ? { share: a.share } : {}), ...(a.class ? { class: a.class } : {}), ...(a.verify !== undefined ? { verify: argv(a.verify) as Array<string> } : {}), ...(a.kill_criteria !== undefined ? { kill_criteria: a.kill_criteria } : {}), ...(a.min_tier !== undefined ? { min_tier: a.min_tier } : {}) }), `project set ${a.id}`, config)
           return { ok: true }
         }
         if (a.kind === "project_shares") {
-          ctx.saveConfig(setShares(config, a.shares), "project shares edited from the dashboard")
+          ctx.saveConfig(setShares(config, a.shares), "project shares edited from the dashboard", config)
           return { ok: true }
         }
-        const r = removeProject(config, store, a.id, { force: a.force ?? false })
-        ctx.saveConfig(r.config, `project remove ${a.id}`)
-        return { ok: true, declined: r.declined }
+        const declined = removeProject(config, store, a.id, { force: a.force ?? false, saveConfig: ctx.saveConfig })
+        return { ok: true, declined }
       } catch (e) {
         if (e instanceof ProjectError) throw new ActionError(e.message)
         throw e
       }
     }
+    case "strategy": {
+      if (!a.strategy.trim()) throw new ActionError("the strategy cannot be empty")
+      commitOperatorFile(ctx.root, "governance/strategy.md", a.revision, a.strategy.endsWith("\n") ? a.strategy : `${a.strategy}\n`, "strategy: edited from the dashboard")
+      return { ok: true }
+    }
     case "settings": {
-      const config = ctx.config()
-      if (a.strategy !== undefined && !a.strategy.trim()) throw new ActionError("the strategy cannot be empty; the CEO allocates against it")
+      const config = forEdit(a.revision)
+
       const next = {
         ...config,
         budget: { ...config.budget, ...(a.budget?.monthly_usd !== undefined ? { monthly_usd: a.budget.monthly_usd } : {}), ...(a.budget?.session_max_usd !== undefined ? { session_max_usd: a.budget.session_max_usd } : {}) },
@@ -698,27 +693,13 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       }
       if (a.budget || a.inbox || a.audit_weekly_sample !== undefined || a.runtime) {
         const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })(next)
-        if (Exit.isFailure(exit)) throw new ActionError(`refused: ${String(exit.cause).slice(0, 400)}`) // nothing written yet: the strategy comes after validation
-        ctx.saveConfig(exit.value, "settings edited from the dashboard")
-      }
-      if (a.strategy !== undefined) {
-        const path = NodePath.join(ctx.root, "governance", "strategy.md")
-        writeFileSync(path, a.strategy.endsWith("\n") ? a.strategy : `${a.strategy}\n`)
-        spawnSync("git", ["add", "governance/strategy.md"], { cwd: ctx.root })
-        spawnSync("git", ["-c", "user.name=holdco", "-c", "user.email=holdco@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "strategy: edited from the dashboard"], { cwd: ctx.root })
+        if (Exit.isFailure(exit)) throw new ActionError(`refused: ${String(exit.cause).slice(0, 400)}`)
+        ctx.saveConfig(exit.value, "settings edited from the dashboard", config)
       }
       return { ok: true }
     }
     case "promote": {
-      const config = ctx.config()
-      const order: ReadonlyArray<Tier> = ["T0", "T1", "T2", "T3"]
-      const x = config.actions.find((y) => y.id === a.action)
-      if (!x) throw new ActionError(`unknown action '${a.action}'`)
-      if (x.graduation === "never") throw new ActionError(`${a.action} is marked graduation: never`)
-      const to = order[Math.max(0, order.indexOf(x.tier) - 1)] as Tier
-      ctx.saveConfig({ ...config, actions: config.actions.map((y) => (y.id === a.action ? { ...y, tier: to } : y)) }, `promote ${a.action} ${x.tier} → ${to}`)
-      store.undemote(a.action)
-      return { ok: true, from: x.tier, to }
+      return { ok: true, ...promote(ctx.root, store, ctx.config(), now, a.action, ctx.saveConfig) }
     }
   }
 }

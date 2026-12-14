@@ -352,6 +352,53 @@
             "prices"
           ],
           "additionalProperties": false
+        },
+        "agy": {
+          "type": "object",
+          "properties": {
+            "auth": {
+              "type": "string",
+              "enum": [
+                "api_key",
+                "subscription"
+              ]
+            },
+            "auth_env": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]*$"
+            },
+            "prices": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "input_per_mtok": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "cached_input_per_mtok": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "output_per_mtok": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "input_per_mtok",
+                  "cached_input_per_mtok",
+                  "output_per_mtok"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
@@ -366,7 +413,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -381,7 +429,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -398,7 +447,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -413,7 +463,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -430,7 +481,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -445,7 +497,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -462,7 +515,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -477,7 +531,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -494,7 +549,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -509,7 +565,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -526,7 +583,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -541,7 +599,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -558,7 +617,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -573,7 +633,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -590,7 +651,8 @@
               "type": "string",
               "enum": [
                 "claude",
-                "codex"
+                "codex",
+                "agy"
               ]
             },
             "model": {
@@ -605,7 +667,8 @@
                 "high",
                 "xhigh",
                 "max",
-                "ultra"
+                "ultra",
+                "persistent"
               ]
             }
           },
@@ -625,7 +688,8 @@
                   "type": "string",
                   "enum": [
                     "claude",
-                    "codex"
+                    "codex",
+                    "agy"
                   ]
                 },
                 "model": {
@@ -640,7 +704,8 @@
                     "high",
                     "xhigh",
                     "max",
-                    "ultra"
+                    "ultra",
+                    "persistent"
                   ]
                 }
               },
@@ -1188,6 +1253,14 @@
               "minItems": 1
             },
             "postcheck": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1
+            },
+            "receipt": {
               "type": "array",
               "items": {
                 "type": "string",

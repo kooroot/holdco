@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { cx } from "zyzz"
 import { style, vars } from "../../zyzz.config.ts"
-import { clock, usd } from "../format.ts"
+import { clock } from "../format.ts"
 import { useAct, useSnapshot, useTicket } from "../hooks.ts"
 import type { Snapshot } from "../api.ts"
 import { Brief } from "../ticket/Brief.tsx"
@@ -34,7 +34,7 @@ const Pane = ({ id, graded, onGrade }: { id: string; graded: Graded | undefined;
   const search = useSearchState()
   useEffect(() => { setNote(""); setTab("diff") }, [id])
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || search.ticket || search.new) return; if ((e.target as HTMLElement).matches("input, textarea, select") || graded || q.data?.verdict) return; if (e.key === "a" || e.key === "r") onGrade(e.key === "a" ? "approve" : "reject", note) }
+    const onKey = (e: KeyboardEvent) => { if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || search.ticket || search.new) return; if ((e.target as HTMLElement).matches("input, textarea, select") || !q.data || graded || q.data.verdict) return; if (e.key === "a" || e.key === "r") onGrade(e.key === "a" ? "approve" : "reject", note) }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
   })
@@ -49,7 +49,7 @@ const Pane = ({ id, graded, onGrade }: { id: string; graded: Graded | undefined;
   return (
     <>
       <div {...st.pane()}>
-        <div><div {...ui.row()} style={{ gap: 8 }}><Code>{tk.id}</Code><Pill>{tk.department}</Pill>{tk.action ? <Pill mono>{tk.action}</Pill> : null}<span {...cn(ui.muted(), ui.small())}>{t("{n} sessions, {c}", { n: d.sessions.length, c: usd(d.cost) })}</span></div><h3 {...ui.h3()} style={{ marginTop: 6 }} title={tk.title}>{tx(tk.title)}</h3></div>
+        <div><div {...ui.row()} style={{ gap: 8 }}><Code>{tk.id}</Code><Pill>{tk.department}</Pill>{tk.action ? <Pill mono>{tk.action}</Pill> : null}</div><h3 {...ui.h3()} style={{ marginTop: 6 }} title={tk.title}>{tx(tk.title)}</h3></div>
         <Brief goal={tk.goal} criteria={tk.done_criteria} />
         <Kv rows={[[t("Senior said"), <span {...ui.small()}>{tx(d.events.filter((e) => e.to_state === "ready_for_verification").at(-1)?.note) || "—"}</span>]]} />
         <Tabs tabs={[["diff", t("Diff")], ["files", t("Files")]]} value={tab} onChange={setTab} />
@@ -98,8 +98,8 @@ export const Audit = () => {
     return () => window.removeEventListener("keydown", onKey)
   })
   if (!S) return <Empty>{t("Loading…")}</Empty>
-  const gradedN = sample.filter((x) => graded[x.id]).length
-  const allGraded = S.audit.sample.length === 0
+  const gradedN = S.audit.graded
+  const allGraded = S.audit.due && S.audit.sample.length === 0
   const onGrade = async (verdict: "approve" | "reject", note: string) => {
     if (!current) return
     const r = await act({ kind: "grade", id: current, verdict, ...(note ? { note } : {}) })
@@ -108,9 +108,9 @@ export const Audit = () => {
   }
   return (
     <>
-      <Head title={t("Weekly audit")} lead={t("Grade the sample before you see the judge's verdict. Your grades calibrate Verification; skipping two weeks freezes graduation and improvement.")} right={<><Pill tone={S.audit.due ? "signal" : "ok"}>{t("{g} of {n} graded · {l} labels total", { g: gradedN, n: sample.length, l: S.audit.labels_total })}{S.audit.agreement !== null ? t(" · agreement {a}", { a: S.audit.agreement.toFixed(2) }) : ""}</Pill><Button tone="primary" disabled={!allGraded} title={S.audit.last_audit_at ? t("last audit {t}", { t: clock(S.audit.last_audit_at) }) : t("no audit recorded yet")} onClick={() => void act({ kind: "audit_done" }, t("Audit recorded for this week")).then((r) => { if (r) { setGraded({}); setRows([]) } })}>{t("Finish this week's audit")}</Button></>} />
+      <Head title={t("Weekly audit")} lead={t("Grade each ticket to reveal the judge's verdict. Graduation and improvement pause after {n} missed weekly audits.", { n: S.audit.freeze_after_missed })} right={<><Pill tone={S.audit.due ? "signal" : "ok"}>{t("{g} of {n} graded · {l} labels total", { g: gradedN, n: gradedN + S.audit.sample.length, l: S.audit.labels_total })}{S.audit.agreement !== null ? t(" · agreement {a}", { a: S.audit.agreement.toFixed(2) }) : ""}</Pill><Button tone="primary" disabled={!allGraded} title={S.audit.last_audit_at ? t("last audit {t}", { t: clock(S.audit.last_audit_at) }) : t("no audit recorded yet")} onClick={() => void act({ kind: "audit_done" }, t("Audit recorded for this week")).then((r) => { if (r) { setGraded({}); setRows([]) } })}>{t("Finish this week's audit")}</Button></>} />
       <div {...st.grid()}>
-        <Card>{sample.length ? sample.map((x) => <a key={x.id} href="#" {...cx(st.item(), x.id === current && st.active(), graded[x.id] && st.done())} onClick={(e) => { e.preventDefault(); setSel(x.id) }}><span {...st.id()}><span>{x.id}</span><span>{graded[x.id] ? t(graded[x.id]!.agreement ? "agree" : "disagree") : x.confidence === "low" ? t("low confidence") : ""}</span></span><span>{tx(x.title)}</span><span {...cn(ui.small(), ui.muted())}>{x.department}{x.action ? ` · ${x.action}` : ""}</span></a>) : <Empty title={t("Nothing to grade")}>{t(S.audit.labels_total ? "Every recent verdict is graded. Record the audit so the week counts." : "Verdicts appear here once tickets have been judged.")}</Empty>}</Card>
+        <Card>{sample.length ? sample.map((x) => <a key={x.id} href="#" {...cx(st.item(), x.id === current && st.active(), graded[x.id] && st.done())} onClick={(e) => { e.preventDefault(); setSel(x.id) }}><span {...st.id()}><span>{x.id}</span><span>{graded[x.id] ? t(graded[x.id]!.agreement ? "agree" : "disagree") : ""}</span></span><span>{tx(x.title)}</span><span {...cn(ui.small(), ui.muted())}>{x.department}{x.action ? ` · ${x.action}` : ""}</span></a>) : <Empty title={t("Nothing to grade")}>{t(!S.audit.due ? "Audit recorded for this week" : S.audit.graded ? "The sample is graded. Finish the audit to record this week." : "Verdicts appear here once tickets have been judged.")}</Empty>}</Card>
         <Card>{current ? <Pane id={current} graded={graded[current]} onGrade={onGrade} /> : <Empty title={t("Pick a ticket")}>{t("The branch diff, the goal and the done criteria appear here.")}</Empty>}</Card>
       </div>
     </>

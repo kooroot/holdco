@@ -104,6 +104,7 @@ export const quota = async (env: Record<string, string | undefined>): Promise<En
 
 /** D75: one haiku-class call that returns the texts translated, as structured output; no tools, nothing written. */
 export const translateTexts = async (req: TranslateRequest): Promise<TranslateResult> => {
+  const controller = new AbortController()
   const schema = { type: "object", properties: { texts: { type: "array", items: { type: "string" } } }, required: ["texts"], additionalProperties: false }
   const options: Options = {
     cwd: req.cwd,
@@ -112,16 +113,22 @@ export const translateTexts = async (req: TranslateRequest): Promise<TranslateRe
     allowedTools: [],
     disallowedTools: ["Bash", "Edit", "Write", "Read", "WebFetch", "WebSearch", "Task", "Agent"],
     maxTurns: 1,
-    maxBudgetUsd: 0.5,
+    maxBudgetUsd: req.maxBudgetUsd,
+    abortController: controller,
     outputFormat: { type: "json_schema", schema },
     env: { ...req.env } as Record<string, string>,
   }
-  let result: SDKResultMessage | undefined
-  for await (const msg of (await loadQuery())({ prompt: JSON.stringify(req.texts), options })) if (msg.type === "result") result = msg
-  if (!result || result.subtype !== "success") throw new Error(`translate: ${result?.subtype ?? "no result"}`)
-  const out = (result.structured_output as { texts?: Array<string> } | undefined)?.texts
-  if (!out || out.length !== req.texts.length) throw new Error(`translate: expected ${req.texts.length} texts, got ${out?.length ?? 0}`)
-  return { texts: out, costUsd: result.total_cost_usd ?? 0 }
+  const timer = setTimeout(() => controller.abort(), req.timeoutMs)
+  try {
+    let result: SDKResultMessage | undefined
+    for await (const msg of (await loadQuery())({ prompt: JSON.stringify(req.texts), options })) if (msg.type === "result") result = msg
+    const costUsd = result?.total_cost_usd ?? 0
+    if (!result || result.subtype !== "success") return { texts: [], costUsd, error: `translate: ${result?.subtype ?? "no result"}` }
+    const out = (result.structured_output as { texts?: unknown } | undefined)?.texts
+    return { texts: Array.isArray(out) ? out : [], costUsd }
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /** D82: one call, no tools, structured answer — the Operator's question answered from the context the kernel assembled. */
@@ -136,7 +143,7 @@ export const ask = async (req: AskRequest): Promise<AskResult> => {
     disallowedTools: ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "WebFetch", "WebSearch", "Task", "Agent", "NotebookEdit"],
     settingSources: [],
     maxTurns: 4, // the structured answer is itself a tool call; one retry if the first does not validate
-    maxBudgetUsd: 5,
+    maxBudgetUsd: req.maxBudgetUsd,
     outputFormat: { type: "json_schema", schema: req.schema },
     abortController: controller,
     env: { ...req.env } as Record<string, string>,
@@ -144,9 +151,9 @@ export const ask = async (req: AskRequest): Promise<AskResult> => {
   try {
     let result: SDKResultMessage | undefined
     for await (const msg of (await loadQuery())({ prompt: req.prompt, options })) if (msg.type === "result") result = msg
-    if (!result || result.subtype !== "success") throw new Error(`ask: ${result?.subtype ?? "no result"}`)
-    if (result.structured_output === undefined || result.structured_output === null) throw new Error("ask: the model returned no structured answer")
-    return { output: result.structured_output, costUsd: result.total_cost_usd ?? 0 }
+    const costUsd = result?.total_cost_usd ?? 0
+    if (!result || result.subtype !== "success") return { output: null, costUsd, error: `ask: ${result?.subtype ?? "no result"}` }
+    return { output: result.structured_output, costUsd }
   } catch (e) {
     throw controller.signal.aborted ? new Error(`ask: no answer within ${Math.round(req.timeoutMs / 1000)}s`) : e
   } finally {

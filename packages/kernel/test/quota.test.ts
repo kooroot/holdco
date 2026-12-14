@@ -1,6 +1,6 @@
 /** D72: subscription rate-limit windows as the company's real budget. */
 import { describe, expect, test } from "bun:test"
-import { aheadOfWeek, fmtReset, mergeSessionWindow, QUOTA_DEFAULTS, quotaVerdict, readQuota, renderQuota, type Quota } from "../src/supervisor/quota.ts"
+import { aheadOfWeek, fmtReset, mergeSessionWindow, QUOTA_DEFAULTS, quotaVerdict, readQuota, renderQuota, sendQuotaWarnings, type Quota } from "../src/supervisor/quota.ts"
 import { Store } from "../src/store/store.ts"
 
 const H = 3_600_000
@@ -10,6 +10,45 @@ const w5 = (used: number, resetsIn = 2 * H) => ({ id: "5h", label: "5-hour", use
 const w7 = (used: number, resetsIn = 3 * 24 * H) => ({ id: "7d", label: "7-day", used_pct: used, resets_at: now + resetsIn, length_ms: 7 * 24 * H })
 
 describe("quota verdicts", () => {
+  test("an unconfirmed quota warning retries only while relevant and keeps confirmed destinations across polls", async () => {
+    const store = new Store(":memory:")
+    const attempts: string[][] = []
+    const poll = async (quota: Quota) => sendQuotaWarnings(store, quota, QUOTA_DEFAULTS, now, async (_, accepted) => {
+      attempts.push(accepted ?? [])
+      if (attempts.length === 1) return { accepted: ["first"] }
+    })
+    try {
+      await poll(q([w5(96)]))
+      await poll(q([w5(91, -1)]))
+      await poll(q([w5(90)], { fetched_at: now - 7 * H }))
+      expect(attempts).toEqual([[]])
+      await poll(q([w5(98, 2 * H - 400)]))
+      await poll(q([w5(99)]))
+      expect(attempts).toEqual([[], ["first"]])
+    } finally { store.close() }
+  })
+  test("warning state is scoped by engine and window, ignores stale readings and handles unknown resets", async () => {
+    const store = new Store(":memory:")
+    const take = async (quota: Quota) => {
+      const sent: string[] = []
+      await sendQuotaWarnings(store, quota, QUOTA_DEFAULTS, now, async (w) => { sent.push(w.id) })
+      return sent
+    }
+    const unknown = { ...w5(90), resets_at: null }
+    try {
+      expect(await take(q([w5(100)], { fetched_at: now - 7 * H }))).toEqual([])
+      expect(await take(q([w5(95, -100), w7(50)]))).toEqual([])
+      expect(await take(q([unknown, w7(97)]))).toEqual(["5h", "7d"])
+      expect(await take(q([unknown, w7(99)]))).toEqual([])
+      expect(await take(q([unknown], { engine: "codex" }))).toEqual(["5h"])
+      expect(await take(q([{ ...unknown, used_pct: 15 }]))).toEqual([])
+      expect(await take(q([unknown]))).toEqual(["5h"])
+      expect(await take(q([w5(95)]))).toEqual([])
+      expect(await take(q([unknown]))).toEqual([])
+      expect(await take(q([w5(97, 2 * H + 800)]))).toEqual([])
+      expect(store.db.query("SELECT key FROM meta WHERE key LIKE 'quota_alert:%'").all()).toHaveLength(3)
+    } finally { store.close() }
+  })
   test("ok below the thresholds; pause at pause_at on any window, naming the window and its reset", () => {
     expect(quotaVerdict(q([w5(40), w7(30)]), QUOTA_DEFAULTS, now).kind).toBe("ok")
     const v = quotaVerdict(q([w5(92), w7(30)]), QUOTA_DEFAULTS, now)

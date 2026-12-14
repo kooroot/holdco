@@ -29,12 +29,12 @@ export interface GuardContext {
   }
 }
 
-// Tool names differ by engine. Claude Code: Edit/Write/Bash/Read…; Codex: apply_patch, shell/exec_command.
-const WRITE_TOOLS: ReadonlySet<string> = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"])
+// Tool names differ by engine. Claude Code: Edit/Write/Bash/Read…; Codex: apply_patch, shell/exec_command; Antigravity (agy): write_file, edit_file, run_command, read_file/view_file.
+const WRITE_TOOLS: ReadonlySet<string> = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "notebook_edit", "sed_file"])
 const PATCH_TOOLS: ReadonlySet<string> = new Set(["apply_patch", "ApplyPatch"])
-const SHELL_TOOLS: ReadonlySet<string> = new Set(["Bash", "shell", "exec_command", "local_shell", "container.exec"])
-const READ_TOOLS: ReadonlySet<string> = new Set(["Read", "Grep", "Glob", "read_file", "list_dir", "grep_files"])
-const READ_KEYS = ["file_path", "path", "pattern", "glob"] as const
+const SHELL_TOOLS: ReadonlySet<string> = new Set(["Bash", "shell", "exec_command", "local_shell", "container.exec", "run_command", "send_command_input"])
+const READ_TOOLS: ReadonlySet<string> = new Set(["Read", "Grep", "Glob", "read_file", "view_file", "list_dir", "grep_files", "grep_search", "find_by_name"])
+const READ_KEYS = ["file_path", "path", "Path", "AbsolutePath", "DirectoryPath", "SearchPath", "SearchDirectory", "pattern", "glob"] as const
 const COMPANY_TOOLS = /^mcp__company__/
 const JUNIOR_WRITERS: ReadonlySet<string> = new Set(["junior-worker", "junior_worker"])
 const PATCH_HEADER = /^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm
@@ -53,7 +53,7 @@ const findPatch = (event: HookEvent): string | undefined => {
 
 /** A shell command as one string, whether the engine sent a string or an argv array. */
 const shellCommand = (event: HookEvent): string => {
-  const c = event.tool_input?.["command"] ?? event.tool_input?.["cmd"]
+  const c = event.tool_input?.["command"] ?? event.tool_input?.["cmd"] ?? event.tool_input?.["CommandLine"]
   if (typeof c === "string") return c
   if (Array.isArray(c)) return c.filter((x): x is string => typeof x === "string").join(" ")
   return ""
@@ -98,7 +98,7 @@ export const evaluateGuard = (id: Identity, event: HookEvent, ctx: GuardContext)
   const tool = event.tool_name
 
   if (WRITE_TOOLS.has(tool)) {
-    return judgeWrite(id, event, ctx, inputString(event, "file_path") || inputString(event, "notebook_path"))
+    return judgeWrite(id, event, ctx, inputString(event, "file_path") || inputString(event, "notebook_path") || inputString(event, "Path") || inputString(event, "TargetFile") || inputString(event, "path"))
   }
 
   const patch = PATCH_TOOLS.has(tool) ? (findPatch(event) ?? "") : findPatch(event)

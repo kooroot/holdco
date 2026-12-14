@@ -5,6 +5,7 @@
  */
 import { Schema } from "effect"
 import { HttpApiSchema } from "effect/http-api"
+import { ENGINE_IDS } from "../config/company.ts"
 import { Interrupt } from "../schema/interrupts.ts"
 
 const Str = Schema.String
@@ -31,7 +32,7 @@ export const InboxVerdict = Schema.Struct({ verdict: Str, overall: Num, confiden
 export const InboxItem = Schema.Struct({
   id: Num, kind: Str, ticket_id: NullStr, payload: Schema.Record(Str, Schema.Unknown), status: Schema.Literals(["open", "approved", "rejected", "expired"]),
   created_at: Num, decided_at: NullNum, note: NullStr, urgency: Urgency, batched_at: NullNum,
-  expires_at: NullNum, ticket: Schema.NullOr(InboxTicket), verdict: Schema.NullOr(InboxVerdict), proposal: Schema.Unknown, review: Schema.Unknown,
+  expires_at: NullNum, undo_on_reject: Bool, needs_receipt: Bool, ticket: Schema.NullOr(InboxTicket), verdict: Schema.NullOr(InboxVerdict), proposal: Schema.Unknown, review: Schema.Unknown,
 })
 
 export const RunningSession = Schema.Struct({ id: Str, ticket_id: Str, role: Str, kind: Str, engine: Str, model: Str, started_at: Num })
@@ -41,19 +42,36 @@ export const SessionRow = Schema.Struct({
 })
 
 export const Share = Schema.Struct({ department: Str, share: Num, cap: Num, used: Num, ratio: Num, actual: Num })
-export const Budget = Schema.Struct({ mode: Schema.Literals(["metered", "advisory"]), monthly: Num, session_max: Num, spent_month: Num, spent_today: Num, shares: Schema.Array(Share), daily: Schema.Array(Schema.Struct({ day: Str, usd: Num })) })
+export const Budget = Schema.Struct({ mode: Schema.Literals(["metered", "advisory"]), reserved: NullNum, translation_24h: Num, monthly: Num, session_max: Num, spent_month: Num, spent_today: Num, shares: Schema.Array(Share), daily: Schema.Array(Schema.Struct({ day: Str, usd: Num })) })
 
-export const AuditSampleItem = Schema.Struct({ id: Str, title: Str, department: Str, action: NullStr, branch: NullStr, confidence: NullStr })
+export const AuditSampleItem = Schema.Struct({ id: Str, title: Str, department: Str, action: NullStr, branch: NullStr })
 export const LabelRow = Schema.Struct({ ticket_id: Str, action: NullStr, operator_verdict: Str, at: Num })
-export const Audit = Schema.Struct({ weekly_sample: Num, sample: Schema.Array(AuditSampleItem), labels_total: Num, agreement: NullNum, last_audit_at: NullNum, due: Bool, freeze_after_missed: Num, recent_labels: Schema.Array(LabelRow) })
+export const Audit = Schema.Struct({ weekly_sample: Num, graded: Num, sample: Schema.Array(AuditSampleItem), labels_total: Num, agreement: NullNum, last_audit_at: NullNum, due: Bool, freeze_after_missed: Num, recent_labels: Schema.Array(LabelRow) })
 
 export const Tier = Schema.Literals(["T0", "T1", "T2", "T3"])
 export const QualityRow = Schema.Struct({ id: Str, department: Str, tier: Tier, effective: Tier, graduation: Str, labels: Num, agreement: NullNum, demotions: Num, eligible: Bool, proposedTier: Schema.NullOr(Tier), reasons: Schema.Array(Str), verdicts: Num })
 
+const Workload = {
+  inbox: Num, approvals: Num, manual: Num, other: Num,
+  labels: Num, agreements: Num, disagreements: Schema.Array(Str),
+}
+const Deliveries = {
+  ...Workload, session_tickets: Num, completed: Num, declined: Num,
+  autonomous: Num, approval_only: Num, assisted: Num, autonomous_rate: NullNum,
+  extra_per_completion: NullNum, usd_per_completion: NullNum, outcomes: Schema.Array(Str),
+}
+export const Baseline = Schema.Struct({
+  timezone: Str,
+  weeks: Schema.Array(Schema.Struct({
+    from: Str, until: Str, company: Schema.Struct({ ...Workload, median_ms: NullNum }),
+    project_totals: Schema.Struct(Deliveries), projects: Schema.Array(Schema.Struct({ project: Str, ...Deliveries })),
+  })),
+})
+
 export const Replay = Schema.Struct({ ticket_id: Str, operator_verdict: Str, recorded_verdict: Str, candidate_verdict: Str })
 export const Candidate = Schema.Struct({ tag: Str, at: Num, watch_until: Num, changes: Str, replay: NullStr, replays: Schema.Array(Replay), canary_sessions: Num, canary_reject_rate: NullNum, baseline_sessions: Num, baseline_reject_rate: NullNum })
 export const Release = Schema.Struct({ tag: Str, at: Num, watch_until: Num, changes: Str, status: Str, promoted_to: NullStr })
-export const ActionLogRow = Schema.Struct({ id: Num, at: Num, ticket_id: NullStr, action: Str, effective_tier: Str, rolled_back: Num, undo: Str, undoable: Bool })
+export const ActionLogRow = Schema.Struct({ id: Num, at: Num, ticket_id: NullStr, action: Str, effective_tier: Str, rolled_back: Num, undoable: Bool, reserved_usd: NullNum, actual_usd: NullNum, refunded_usd: NullNum, receipt_issue: NullStr })
 export const Activity = Schema.Struct({ ticket_id: Str, at: Num, actor: Str, from_state: NullStr, to_state: Str, note: NullStr, title: Str })
 
 /** D70: a registered project with what the Operator weighs it against — spend this month and open work. */
@@ -78,15 +96,29 @@ export const Department = Schema.Struct({ id: Str, share: Num, open: Num, senior
 export const EngineClientRow = Schema.Struct({ engine: Str, package: Str, version: NullStr, from: Schema.Literals(["company", "adapter", "missing"]), shipped: NullStr, unverified: NullStr, latest: NullStr, update: NullStr, error: NullStr,
   /** D98: the engine is failing sessions for a reason that is not the work; sessions on it wait until `until`, then one tries. */
   fault: Schema.NullOr(Schema.Struct({ kind: Schema.Literals(["limit", "billing", "auth", "outage"]), detail: Str, since: Num, until: Num, strikes: Num })) })
-export const EngineClients = Schema.Struct({ checked_at: NullNum, rows: Schema.Array(EngineClientRow) })
+export const EngineClients = Schema.Struct({ checked_at: NullNum, rows: Schema.Array(EngineClientRow), available: Schema.optionalKey(Schema.Array(Str)) })
 export const Org = Schema.Struct({ executive: Str, improvement: Bool, juniors: Bool, departments: Schema.Array(Department), roles: Schema.Record(Str, Str), by_department: Schema.Record(Str, Str), engines: Schema.Array(Str), models: Schema.Record(Str, Schema.Array(Str)), unavailable: Schema.Record(Str, Str) })
 export const Settings = Schema.Struct({
-  strategy: Str, budget: Schema.Struct({ monthly_usd: Num, session_max_usd: Num }), inbox: Schema.Struct({ batch_at: Str, timeout: Str }), audit_weekly_sample: Num,
+  revision: Str, strategy: Str, strategy_revision: Str, budget: Schema.Struct({ monthly_usd: Num, session_max_usd: Num }), inbox: Schema.Struct({ batch_at: Str, timeout: Str }), audit_weekly_sample: Num,
   runtime: Schema.Struct({ tick: Str, max_concurrent_sessions: Num, max_attempts: Num }), actions: Schema.Array(Schema.Struct({ id: Str, department: Str, tier: Tier })),
 })
 
 /** What an open ticket waits on: `on` is a key the UI words (session, ceo_triage, ceo_proposal, coo_review, operator, senior_slot, verification_slot, lease, kernel; D88: needs, parts — `detail` lists the tickets; D94: retry — backing off until `eta`); `eta` when that is expected to move. */
 export const Waiting = Schema.Struct({ ticket_id: Str, title: Str, state: TicketState, on: Str, eta: NullNum, detail: NullStr, stall: Schema.NullOr(Schema.Struct({ since: Num, reason: Str })) })
+
+const SwarmRow = Schema.Struct({
+  id: Num, kind: Str, baselineOnly: Bool, scope: Str, started_at: Num, closed_at: NullNum, decision: NullStr, reason: NullStr,
+  target: NullStr, ticket_id: NullStr, ticket_state: NullStr, budget: Num, cost: Num, measure: NullStr, stop: NullStr,
+  lanes: Schema.Array(Schema.Struct({ lane: Str, status: Str, cost: Num, attempts: Num })),
+  proposals: Schema.Array(Schema.Struct({ lane: Str, title: Str, target: Str, hypothesis: Str, intervention: Str,
+    measure: Str, follow_up_hours: NullNum, test: Str, stop: Str, evidence: Schema.Array(Str) })),
+  follow_up: Schema.NullOr(Schema.Struct({ after_hours: Num, due_at: NullNum, checked_at: NullNum,
+    result: Schema.NullOr(Schema.Literals(["baseline", "observed", "missing"])) })),
+  outcome: Schema.Struct({
+    status: Str, release: NullStr, name: NullStr, unit: NullStr, goal: NullNum, source: NullStr,
+    before: NullNum, after: NullNum, before_n: NullNum, after_n: NullNum, observed_at: NullNum,
+  }),
+})
 
 export const Snapshot = Schema.Struct({
   now: Num,
@@ -107,6 +139,7 @@ export const Snapshot = Schema.Struct({
   budget: Budget,
   audit: Audit,
   quality: Schema.Array(QualityRow),
+  swarms: Schema.Array(SwarmRow),
   graduation_policy: Schema.Struct({ samples: Num, agreement: Num, demotion_agreement: Num, demotion_window: Num }),
   release_policy: Schema.Struct({ day: Str, at: Str, min_gain: Num, max_regression: Num, watch: Str, canary_traffic: Num }),
   candidate: Schema.NullOr(Candidate),
@@ -129,6 +162,7 @@ export const Diff = Schema.Struct({ base: Str, stat: Str, patch: Str, truncated:
 export const VerdictFull = Schema.Struct({ verdict: Str, overall: Num, confidence: Str, at: Num, payload: Schema.Unknown })
 export const TicketDetail = Schema.Struct({
   ticket: Ticket,
+  document: Schema.NullOr(Schema.Struct({ path: Str, body: Str, commit: Str, blob: Str, branch: Str })),
   events: Schema.Array(Event),
   sessions: Schema.Array(Schema.Struct({ ...SessionRow.fields, report: Schema.Unknown })),
   verdict: Schema.NullOr(VerdictFull),
@@ -163,7 +197,7 @@ export type ChatMessage = typeof ChatMessage.Type
 
 const Level = Schema.Literals(["L1", "L2", "L3", "L4", "L5"])
 export const Action = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("inbox"), id: Num, decision: Schema.Literals(["approved", "rejected"]), note: Schema.optionalKey(Str) }),
+  Schema.Struct({ kind: Schema.Literal("inbox"), id: Num, decision: Schema.Literals(["approved", "rejected"]), note: Schema.optionalKey(Str), receipt: Schema.optionalKey(Schema.Struct({ id: Str, amount_usd: Num })) }),
   Schema.Struct({ kind: Schema.Literal("unblock"), id: Str, note: Str }),
   Schema.Struct({ kind: Schema.Literal("decline"), id: Str, note: Schema.optionalKey(Str) }),
   Schema.Struct({ kind: Schema.Literal("grade"), id: Str, verdict: Schema.Literals(["approve", "reject"]), note: Schema.optionalKey(Str) }),
@@ -186,16 +220,18 @@ export const Action = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("ticket_create"), department: Str, title: Str, goal: Schema.optionalKey(Str), why: Schema.optionalKey(Str), criteria: Schema.optionalKey(Schema.Array(Str)), project: Schema.optionalKey(NullStr), action: Schema.optionalKey(NullStr), priority: Schema.optionalKey(Num), milestone: Schema.optionalKey(NullNum) }),
   Schema.Struct({ kind: Schema.Literal("ticket_edit"), milestone: Schema.optionalKey(NullNum), id: Str, title: Schema.optionalKey(Str), goal: Schema.optionalKey(Str), why: Schema.optionalKey(Str), criteria: Schema.optionalKey(Schema.Array(Str)), priority: Schema.optionalKey(Num), action: Schema.optionalKey(NullStr), project: Schema.optionalKey(NullStr), department: Schema.optionalKey(Str) }),
   Schema.Struct({ kind: Schema.Literal("comment"), id: Str, body: Str }),
-  Schema.Struct({ kind: Schema.Literal("role_set"), role: Str, assignment: Str }),
+  Schema.Struct({ kind: Schema.Literal("role_set"), revision: Str, role: Str, assignment: Str }),
   Schema.Struct({ kind: Schema.Literal("engine_check") }),
-  Schema.Struct({ kind: Schema.Literal("engine_update"), engine: Schema.Literals(["claude", "codex"]), version: Schema.optionalKey(Str) }),
-  Schema.Struct({ kind: Schema.Literal("engine_revert"), engine: Schema.Literals(["claude", "codex"]) }),
-  Schema.Struct({ kind: Schema.Literal("engine_resume"), engine: Schema.Literals(["claude", "codex"]) }),
-  Schema.Struct({ kind: Schema.Literal("project_add"), path: Str, id: Schema.optionalKey(Str), class: Schema.optionalKey(ProjectClass), share: Schema.optionalKey(Num), verify: Schema.optionalKey(Str), create: Schema.optionalKey(Bool) }),
-  Schema.Struct({ kind: Schema.Literal("project_set"), id: Str, share: Schema.optionalKey(Num), class: Schema.optionalKey(ProjectClass), verify: Schema.optionalKey(Str), kill_criteria: Schema.optionalKey(NullStr), min_tier: Schema.optionalKey(Schema.NullOr(Tier)) }),
-  Schema.Struct({ kind: Schema.Literal("project_shares"), shares: Schema.Record(Str, Num) }),
-  Schema.Struct({ kind: Schema.Literal("project_remove"), id: Str, force: Schema.optionalKey(Bool) }),
-  Schema.Struct({ kind: Schema.Literal("settings"), strategy: Schema.optionalKey(Str), budget: Schema.optionalKey(Schema.Struct({ monthly_usd: Schema.optionalKey(Num), session_max_usd: Schema.optionalKey(Num) })), inbox: Schema.optionalKey(Schema.Struct({ timeout: Schema.optionalKey(Str), batch_at: Schema.optionalKey(Str) })), audit_weekly_sample: Schema.optionalKey(Num), runtime: Schema.optionalKey(Schema.Struct({ max_concurrent_sessions: Schema.optionalKey(Num), max_attempts: Schema.optionalKey(Num) })) }),
+  Schema.Struct({ kind: Schema.Literal("engine_enable"), engine: Schema.Literals(ENGINE_IDS) }),
+  Schema.Struct({ kind: Schema.Literal("engine_update"), engine: Schema.Literals(ENGINE_IDS), version: Schema.optionalKey(Str) }),
+  Schema.Struct({ kind: Schema.Literal("engine_revert"), engine: Schema.Literals(ENGINE_IDS) }),
+  Schema.Struct({ kind: Schema.Literal("engine_resume"), engine: Schema.Literals(ENGINE_IDS) }),
+  Schema.Struct({ kind: Schema.Literal("project_add"), revision: Str, path: Str, id: Schema.optionalKey(Str), class: Schema.optionalKey(ProjectClass), share: Schema.optionalKey(Num), verify: Schema.optionalKey(Str), create: Schema.optionalKey(Bool) }),
+  Schema.Struct({ kind: Schema.Literal("project_set"), revision: Str, id: Str, share: Schema.optionalKey(Num), class: Schema.optionalKey(ProjectClass), verify: Schema.optionalKey(Str), kill_criteria: Schema.optionalKey(NullStr), min_tier: Schema.optionalKey(Schema.NullOr(Tier)) }),
+  Schema.Struct({ kind: Schema.Literal("project_shares"), revision: Str, shares: Schema.Record(Str, Num) }),
+  Schema.Struct({ kind: Schema.Literal("project_remove"), revision: Str, id: Str, force: Schema.optionalKey(Bool) }),
+  Schema.Struct({ kind: Schema.Literal("strategy"), revision: Str, strategy: Str }),
+  Schema.Struct({ kind: Schema.Literal("settings"), revision: Str, budget: Schema.optionalKey(Schema.Struct({ monthly_usd: Schema.optionalKey(Num), session_max_usd: Schema.optionalKey(Num) })), inbox: Schema.optionalKey(Schema.Struct({ timeout: Schema.optionalKey(Str), batch_at: Schema.optionalKey(Str) })), audit_weekly_sample: Schema.optionalKey(Num), runtime: Schema.optionalKey(Schema.Struct({ max_concurrent_sessions: Schema.optionalKey(Num), max_attempts: Schema.optionalKey(Num) })) }),
 ])
 export type Action = typeof Action.Type
 

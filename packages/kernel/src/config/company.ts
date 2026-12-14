@@ -162,7 +162,7 @@ const Modules = Schema.Struct({
 
 // ── engines and roles ──────────────────────────────────────────────────────
 
-export const ENGINE_IDS = ["claude", "codex"] as const
+export const ENGINE_IDS = ["claude", "codex", "agy"] as const
 export const EngineId = Schema.Literals(ENGINE_IDS)
 export type EngineId = typeof EngineId.Type
 
@@ -188,16 +188,19 @@ const Engines = Schema.Struct({
   claude: Schema.optionalKey(Schema.Struct({ auth: Schema.optionalKey(AuthMode), auth_env: Schema.optionalKey(EnvName) })),
   /** OpenAI Codex via the Codex SDK. Reports tokens only, so every model used needs a price. */
   codex: Schema.optionalKey(Schema.Struct({ auth: Schema.optionalKey(AuthMode), auth_env: Schema.optionalKey(EnvName), prices: Schema.Record(Text, Price) })),
+  /** Antigravity CLI (`agy`). Runs on the Operator's Google subscription login by default. */
+  agy: Schema.optionalKey(Schema.Struct({ auth: Schema.optionalKey(AuthMode), auth_env: Schema.optionalKey(EnvName), prices: Schema.optionalKey(Schema.Record(Text, Price)) })),
 })
 
-export const authMode = (e: { auth?: AuthMode | undefined } | undefined): AuthMode => e?.auth ?? "api_key"
+export const authMode = (e: { auth?: AuthMode | undefined } | undefined, id?: EngineId): AuthMode =>
+  e?.auth ?? (id === "agy" ? "subscription" : "api_key")
 /** D79: are the dollar budgets real money (an API key somewhere) or a comparison (subscription logins only)? */
 export const budgetMode = (c: Pick<CompanyConfig, "engines" | "budget">): "metered" | "advisory" =>
-  c.budget.enforce ?? (Object.values(c.engines).some((e) => authMode(e as { auth?: AuthMode }) === "api_key") ? "metered" : "advisory")
+  c.budget.enforce ?? ((Object.entries(c.engines) as Array<[EngineId, { auth?: AuthMode } | undefined]>).some(([id, e]) => e !== undefined && authMode(e, id) === "api_key") ? "metered" : "advisory")
 
 
-/** `ultra` exists only on Codex (maximum reasoning with automatic delegation); rejected for Claude roles. */
-export const Effort = Schema.Literals(["low", "medium", "high", "xhigh", "max", "ultra"])
+/** `ultra` and `persistent` exist only on Codex; rejected for non-Codex roles. */
+export const Effort = Schema.Literals(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
 
 /** Which engine and model play a role. Any role can run on any configured engine. */
 export const RoleAssignment = Schema.Struct({
@@ -306,6 +309,8 @@ export const Executor = Schema.Struct({
   undo: Schema.optionalKey(Schema.Array(Text).check(Schema.isMinLength(1))),
   /** Read-only recovery/health probe run after the command; failure blocks rather than retries the action. */
   postcheck: Schema.optionalKey(Schema.Array(Text).check(Schema.isMinLength(1))),
+  /** Read-only lookup of a provider charge/refund by HOLDCO_IDEMPOTENCY_KEY. */
+  receipt: Schema.optionalKey(Schema.Array(Text).check(Schema.isMinLength(1))),
   timeout: Schema.optionalKey(Duration),
 })
 export type Executor = typeof Executor.Type
@@ -326,7 +331,7 @@ const Policy = Schema.Struct({
     canary_traffic: Ratio,
     /**
      * D86: the noise floor. A candidate is promoted or withdrawn on its rejection rate only when at least this many
-     * candidate sessions ran and this many verdicts exist on its sessions' tickets; otherwise the watch is extended once, then
+     * senior production sessions ran and this many approvals or rejections refer to their leases. Otherwise the watch is extended once, then
      * the Operator decides. Defaults: `CANARY_SAMPLE_DEFAULTS`.
      */
     min_sessions: Schema.optionalKey(IntIn(1, 1000)),
@@ -390,6 +395,8 @@ export const Action = Schema.Struct({
   /** Rubric reference in evals/rubrics/. Without one, the action can never go below T2. */
   evaluator: Schema.optionalKey(Text),
   envelope: Schema.optionalKey(Slug),
+  /** Operator-declared upper bound for one external charge. Unpriced USD actions always require T3. */
+  max_cost_usd: Schema.optionalKey(Usd),
   gates: Schema.Array(Text),
   graduation: Schema.Literals(["auto", "never"]),
 })
@@ -448,12 +455,16 @@ export const compositionErrors = (c: Draft): Array<string> => {
 
   for (const id of ENGINE_IDS) {
     const e = c.engines[id]
-    if (e !== undefined && authMode(e) === "api_key" && e.auth_env === undefined) errors.push(`engines.${id}: auth_env is required when auth is api_key`)
+    if (e !== undefined && authMode(e, id) === "api_key" && e.auth_env === undefined) errors.push(`engines.${id}: auth_env is required when auth is api_key`)
   }
 
   // Executors name registered actions and never the merge family, which the kernel executes itself
   for (const [id, ex] of Object.entries(c.executors ?? {})) {
-    if (!c.actions.some((a) => a.id === id)) errors.push(`executors.${id}: not a registered action`)
+    const action = c.actions.find((a) => a.id === id)
+    if (!action) errors.push(`executors.${id}: not a registered action`)
+    const paid = c.envelopes.some((e) => e.id === action?.envelope && e.unit === "usd")
+    if (paid && (!ex.receipt || action?.max_cost_usd === undefined)) errors.push(`executors.${id}: a USD executor requires receipt and an action max_cost_usd`)
+    if (!paid && ex.receipt) errors.push(`executors.${id}: receipt requires a USD envelope`)
     if (/\.merge(\.|$)/.test(id) || id === "code.branch") errors.push(`executors.${id}: merges and branches are executed by the kernel; no executor allowed`)
     if (ex.command.some((s) => /[;&|<>`$]/.test(s) && !/\{[a-z]+\}/.test(s))) errors.push(`executors.${id}: argv entries run without a shell; drop shell syntax`)
   }
@@ -461,7 +472,7 @@ export const compositionErrors = (c: Draft): Array<string> => {
   // Every assignment runs on a configured engine; Codex models need a price to be metered
   const assigned = assignments(c)
   for (const [where, a] of assigned) {
-    if (a.effort === "ultra" && a.engine !== "codex") errors.push(`${where}: effort 'ultra' exists only on codex`)
+    if ((a.effort === "ultra" || a.effort === "persistent") && a.engine !== "codex") errors.push(`${where}: effort '${a.effort}' exists only on codex`)
     if (c.engines[a.engine] === undefined) errors.push(`${where}: engine '${a.engine}' is not configured under engines`)
     if (a.engine === "codex" && c.engines.codex !== undefined && c.engines.codex.prices[a.model] === undefined) {
       errors.push(`${where}: no price for codex model '${a.model}' in engines.codex.prices; spend could not be metered`)
@@ -528,6 +539,9 @@ export const compositionErrors = (c: Draft): Array<string> => {
     }
     if (a.envelope !== undefined && !envelopeIds.includes(a.envelope)) {
       errors.push(`actions.${a.id}: unknown envelope '${a.envelope}'`)
+    }
+    if (a.max_cost_usd !== undefined && !c.envelopes.some((e) => e.id === a.envelope && e.unit === "usd")) {
+      errors.push(`actions.${a.id}: max_cost_usd requires a USD envelope`)
     }
     if (RESERVED_T3_NAMESPACES.some((ns) => a.id.startsWith(ns)) && (a.tier !== "T3" || a.graduation !== "never")) {
       errors.push(`actions.${a.id}: reserved namespace; must be tier T3 with graduation 'never'`)

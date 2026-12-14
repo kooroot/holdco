@@ -9,6 +9,7 @@ import { Brief, Prose } from "./Brief.tsx"
 import { Diff } from "./Diff.tsx"
 import { Files } from "./Files.tsx"
 import { Live } from "./Live.tsx"
+import { Markdown } from "./markdown.tsx"
 import { etaText, waitingText } from "./Waiting.tsx"
 import { getLang, t as tr, useLang, tx } from "../i18n.ts"
 
@@ -69,7 +70,7 @@ export const Drawer = ({ id, onClose }: { id: string; onClose: () => void }) => 
             <div {...ui.row()} style={{ gap: 8 }}><Code>{id}</Code>{t ? <><Pill tone={t.state === "blocked" ? "signal" : t.state === "done" ? "ok" : undefined}>{tr(STATE_LABEL[t.state] ?? t.state)}</Pill><Pill>{t.department}</Pill>{t.action ? <Pill mono>{t.action}</Pill> : null}</> : null}</div>
             {t ? <h3 {...ui.h3()} style={{ marginTop: 6 }} title={t.title}>{tx(t.title)}</h3> : null}
           </div>
-          <Button sm kbd="esc" onClick={onClose}>{tr("Close")}</Button>
+          <Button sm kbd="esc" style={{ whiteSpace: "nowrap", flexShrink: 0 }} onClick={onClose}>{tr("Close")}</Button>
         </div>
         <div {...st.dc()}>
           {q.isError ? <p {...ui.muted()}>{q.error.message}</p> : !d || !t ? <p {...ui.muted()}>{tr("Loading…")}</p> : (
@@ -84,6 +85,13 @@ export const Drawer = ({ id, onClose }: { id: string; onClose: () => void }) => 
                       <div {...ui.row()}><Button tone="primary" onClick={() => { if (!decision.trim()) return toast(tr("Write the decision first"), true); void act({ kind: "unblock", id, note: decision.trim() }, tr("Unblocked")).then((r) => r && onClose()) }}>{tr("Unblock with this decision")}</Button><Button tone="bad" onClick={() => { if (confirm(tr("Decline {id}?", { id }))) void act({ kind: "decline", id }, tr("Declined.")).then((r) => r && onClose()) }}>{tr("Decline the ticket")}</Button></div></div></Card>
                   ) : null}
                   <Brief goal={t.goal} why={t.why} criteria={t.done_criteria} />
+                  {d.document ? (
+                    <Card pad><details>
+                      <summary style={{ cursor: "pointer" }}>{tr("Verified internal document")} · <Code>{d.document.commit.slice(0, 10)}</Code></summary>
+                      <div {...cn(ui.small(), ui.muted())} style={{ margin: "8px 0", overflowWrap: "anywhere" }}>{d.document.path}</div>
+                      <Markdown source={d.document.body} />
+                    </details></Card>
+                  ) : null}
                   <div {...st.facts()}><Kv rows={[...tree, ...(t.branch ? [[tr("Branch"), <Code>{t.branch}</Code>] as [string, React.ReactNode]] : []), [tr("Cost"), tr("{c} across {n} sessions", { c: usd(d.cost), n: d.sessions.length })], [tr("Attempts"), String(t.attempts)], ...(wait ? [[tr("Waiting on"), `${waitingText(wait)}${etaText(wait, snap.data?.now ?? Date.now()) ? ` · ${etaText(wait, snap.data?.now ?? Date.now())}` : ""}`] as [string, React.ReactNode]] : [])]} /></div>
                   {v ? (
                     <Card pad><div {...ui.stack()}><div {...ui.row()}><b>{tr("Verdict")}</b><VerdictPill verdict={v.verdict} /><span {...cn(ui.muted(), ui.small())}>{tr("{o}/4 · {c} confidence", { o: v.overall, c: v.confidence })}</span></div><p {...ui.small()} style={{ margin: 0 }}>{tx(v.payload.summary)}</p>

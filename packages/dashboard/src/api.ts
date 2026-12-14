@@ -37,6 +37,7 @@ const run = <A, E>(eff: Effect.Effect<A, E>): Promise<A> =>
 
 export const api = {
   state: () => run(client.dashboard.state()),
+  baseline: () => run(client.dashboard.baseline()),
   ticket: (id: string, blind = false) => run(client.dashboard.ticket({ params: { id }, query: blind ? { blind: "1" } : {} })),
   files: (id: string) => run(client.dashboard.files({ params: { id } })),
   file: (id: string, path: string) => run(client.dashboard.file({ params: { id }, query: { path } })),

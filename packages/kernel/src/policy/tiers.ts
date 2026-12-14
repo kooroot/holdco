@@ -12,6 +12,7 @@
  *      "Always T3").
  */
 import type { CompanyConfig, Tier } from "../config/company.ts"
+import { envelopeFor, priceApproval } from "./envelopes.ts"
 import { APPROVAL_REQUIRED, LOCKED, matches, matchesGlob, PROJECT_FIXED_LOCKED } from "./paths.ts"
 
 const ORDER: ReadonlyArray<Tier> = ["T0", "T1", "T2", "T3"]
@@ -24,11 +25,13 @@ export class UnknownAction extends Error {
   }
 }
 
-type TierConfig = Pick<CompanyConfig, "modules" | "actions">
+type TierConfig = Pick<CompanyConfig, "modules" | "actions" | "envelopes" | "policy">
 
 export const effectiveTier = (config: TierConfig, actionId: string, activeDemotions: number = 0): Tier => {
   const action = config.actions.find((a) => a.id === actionId)
   if (action === undefined) throw new UnknownAction(actionId)
+  const envelope = envelopeFor(config, action)
+  if (envelope && priceApproval(config, action, envelope)) return "T3"
   let tier = raise(action.tier, Math.max(0, activeDemotions))
   if (tier === "T2" && config.modules.executive !== "ceo+coo") tier = "T3"
   return tier

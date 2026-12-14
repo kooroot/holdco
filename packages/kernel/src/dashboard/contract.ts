@@ -4,10 +4,11 @@
  */
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
-import { Action, ActionResult, Chat, DashboardErrorSchema, SessionEvents, Snapshot, TicketDetail, TicketFile, TicketFiles } from "./schema.ts"
+import { Action, ActionResult, Baseline, Chat, DashboardErrorSchema, SessionEvents, Snapshot, TicketDetail, TicketFile, TicketFiles } from "./schema.ts"
 
 export const DashboardGroup = HttpApiGroup.make("dashboard")
   .add(HttpApiEndpoint.get("state", "/state", { success: Snapshot }))
+  .add(HttpApiEndpoint.get("baseline", "/baseline", { success: Baseline }))
   .add(HttpApiEndpoint.get("ticket", "/ticket/:id", { params: { id: Schema.String }, query: { blind: Schema.optionalKey(Schema.String) }, success: TicketDetail, error: DashboardErrorSchema }))
   .add(HttpApiEndpoint.get("files", "/ticket/:id/files", { params: { id: Schema.String }, success: TicketFiles, error: DashboardErrorSchema }))
   .add(HttpApiEndpoint.get("file", "/ticket/:id/file", { params: { id: Schema.String }, query: { path: Schema.String }, success: TicketFile, error: DashboardErrorSchema }))

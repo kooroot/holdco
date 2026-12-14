@@ -7,14 +7,14 @@ Operations is the most mechanical rubric. Per-ticket sections (`#deploy`, `#obse
 
 ## #deploy — one deploy ticket (`deploy.staging`, `deploy.production`)
 
-Verification scores the branch `t/<id>`: the deploy plan or runbook change and `docs/holdco/operations/<ticket>.md`. Nothing has been deployed yet: deploys have no executor in v1 and happen by the Operator's hand after approval.
+Verification scores the deploy plan or runbook and `docs/holdco/operations/<ticket>.md` on `t/<id>`. The deployment follows verification and any required approval. Only the kernel can invoke a registered executor. Otherwise the Operator performs the approved work.
 
 | Gate (mechanical) | Check |
 |---|---|
-| `ci-green` | If the project has a remote with checks: green on the merged change being deployed. Otherwise the commands named in `done_criteria` and the repository's test command pass in the Verification worktree |
+| `ci-green` | Cite the kernel’s local project verification when supplied. Otherwise run the commands in `done_criteria` and the repository test command offline in the verification worktree. |
 | `verification-approved` on the change | The change being deployed is a `done` ticket with an approve verdict (`ticket_get` on the referenced ticket is not available to Verification: the senior cites the verdict in the note) |
 | Undo step present | The note and the ticket file name a concrete undo step |
-| `rollback-tested` (`deploy.production` only) | The undo step was exercised on staging or as a dry run, with output quoted |
+| `rollback-tested` (`deploy.production` only) | Cite the kernel’s offline apply and undo check for this commit, including the changed and restored fixture hashes. A runbook or quoted dry run by itself cannot pass. |
 
 | Dimension | Weight | 4 | 2 | 0 |
 |---|---|---|---|---|
@@ -42,6 +42,6 @@ Any secret-hygiene finding is an automatic fail for the period and trips L5 at t
 
 ## 한국어 요약
 
-- **#deploy**(배포 티켓 하나): 브랜치의 배포 계획·런북과 `docs/holdco/operations/<티켓>.md`를 채점. 아직 배포되지 않은 상태(v1은 승인 후 운영자가 직접 수행). 게이트: `ci-green`(체크 있는 원격이면 그 상태, 없으면 완료 기준 명령과 레포 테스트 실행), 배포 대상 변경의 검증 승인(시니어가 노트에 판정 인용), 되돌리기 절차 존재, `rollback-tested`(프로덕션만, 스테이징·드라이런 출력 인용). 항목: 되돌리기 품질(0.40), 범위(0.30), 드라이런 증거(0.30). 통과: 모든 게이트 통과, 종합 3.0 이상, 0점 없음.
+- **#deploy**에서는 브랜치의 배포 계획·런북과 `docs/holdco/operations/<티켓>.md`를 채점합니다. 등록한 실행기가 없으면 검증과 승인 이후 운영자가 배포합니다. `ci-green`은 커널의 로컬 검사 결과를 인용하고, 없으면 완료 조건의 명령과 저장소 테스트를 오프라인으로 실행합니다. 변경에 대한 검증 승인과 구체적인 되돌리기 절차를 확인하세요. 프로덕션 `rollback-tested`에는 같은 커밋에서 커널이 관찰한 파일 변경·복원 해시가 필요합니다. 되돌리기 품질 40%, 범위 30%, 드라이런 증거 30%로 평가합니다. 모든 게이트를 통과하고 종합 3.0 이상이며 0점이 없어야 합니다.
 - **#observe**(읽기 전용 티켓): 완료 기준이 모두 `docs/holdco/operations/<티켓>.md`의 증거로 충족되고, `docs/` 밖 변경이 없고, 시크릿 패턴이 없으면 승인. 아니면 실패 기준을 명시해 반려.
 - **기간 건강**(커널이 측정): SLO 달성(0.30), 배포 가역성(0.25, 100%), 지출 정확도(0.20, 5% 이내), 사고 대응(0.15), 시크릿 위생(0.10, 0건). 시크릿 위생 발견은 해당 기간 자동 실패이며 즉시 L5.

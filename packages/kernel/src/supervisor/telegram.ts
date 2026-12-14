@@ -6,10 +6,14 @@
  * NAT. Only the configured chat may act; every action is the same operation the dashboard and CLI
  * perform (`act`), so the kernel's rules apply unchanged.
  */
-import { budgetMode, type CompanyConfig } from "../config/company.ts"
+import { budgetMode, type CompanyConfig, type EngineId } from "../config/company.ts"
 import { act, ActionError, auditSample, type DashboardContext, snapshot, ticketFiles } from "../dashboard/api.ts"
 import { buildLabel, LOADED, pendingRestart } from "../config/build.ts"
-import { readControl } from "./control.ts"
+import { monthStart } from "../policy/envelopes.ts"
+import { expiresAt, manualMaximum, undoOnReject } from "./decisions.ts"
+import type { InboxItem } from "../store/store.ts"
+import { activeControl } from "./control.ts"
+import { handoffEvent } from "./audit.ts"
 import { quotaPolicy, quotaVerdict, readQuota, fmtReset } from "./quota.ts"
 import { tr as translated } from "./i18n.ts"
 import { describeProposal, type StoredProposal } from "./ask.ts"
@@ -81,18 +85,20 @@ export class TelegramBridge {
   /** Inbox items not yet sent to the phone, with buttons. Call once per supervisor tick. */
   async announce() {
     const { store } = this.o.ctx
-    const timeout = this.o.ctx.config().policy.inbox.timeout
     for (const i of store.inboxOpen()) {
       if (store.getMeta(`tg:sent:${i.id}`) === "1") continue
-      const sent = await this.send(this.renderItem(i.id) ?? "", { reply_markup: this.buttons(i.id) })
+      const sent = await this.send(this.renderItem(i.id) ?? "", { reply_markup: this.buttons(i) })
       if (sent !== undefined) store.setMeta(`tg:sent:${i.id}`, "1") // a card Telegram refused (network, size) is sent again next time
     }
-    void timeout
   }
 
-  private buttons(id: number) {
+  private buttons(item: InboxItem) {
+    const { id } = item
     const L = this.L()
-    return { inline_keyboard: [[{ text: L("✅ Approve", "✅ 승인"), callback_data: `a:${id}` }, { text: L("❌ Reject", "❌ 거절"), callback_data: `r:${id}` }]] }
+    const reject = undoOnReject(this.o.ctx.store.recoveryLog(item)) ? L("↩ Reject and undo", "↩ 거절하고 되돌리기") : L("❌ Reject", "❌ 거절")
+    const buttons = [{ text: reject, callback_data: `r:${id}` }]
+    if (manualMaximum(item) === undefined) buttons.unshift({ text: L("✅ Approve", "✅ 승인"), callback_data: `a:${id}` })
+    return { inline_keyboard: [buttons] }
   }
 
   /** D75: agent-written text in the Operator's language when a translation exists; the original otherwise. */
@@ -105,7 +111,7 @@ export class TelegramBridge {
     const t = i.ticket_id ? store.ticket(i.ticket_id) : undefined
     const v = i.ticket_id ? store.verdictFor(i.ticket_id) : undefined
     const p = i.ticket_id ? (store.proposal(i.ticket_id)?.proposal as { decision?: string; why_now?: string; expected_cost?: string; rollback_plan?: string } | undefined) : undefined
-    const expires = ["issue", "graduation", "manual_action"].includes(i.kind) ? null : i.created_at + ((): number => { const d = this.o.ctx.config().policy.inbox.timeout; const m = /^(\d+)(m|h|d)$/.exec(d); return m ? Number(m[1]) * ({ m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as "m" | "h" | "d"] as number) : 0 })()
+    const expires = expiresAt(i, this.o.ctx.config())
     const L = this.L()
     const kind = KIND_LABEL[i.kind]
     const lines = [
@@ -115,6 +121,8 @@ export class TelegramBridge {
       v ? `${L("Verdict", "판정")}: <b>${esc(v.verdict)}</b> ${v.overall}/4, ${esc(v.confidence)} — ${esc(this.tx((JSON.parse(v.payload) as { summary?: string }).summary ?? "").slice(0, 700))}` : "",
       p ? `CEO: ${esc(this.tx(p.decision))}\n${L("Why now", "왜 지금")}: ${esc(this.tx(p.why_now))}\n${L("Cost", "비용")}: ${esc(p.expected_cost)} · ${L("Rollback", "롤백")}: ${esc(this.tx(p.rollback_plan))}` : "",
       typeof i.payload["note"] === "string" ? esc(this.tx(i.payload["note"]).slice(0, 700)) : "",
+      manualMaximum(i) !== undefined ? L("Record the receipt ID and actual USD amount in the dashboard.", "대시보드에서 영수증 ID와 실제 결제액(USD)을 입력하세요.") : "",
+      i.kind === "recovery" && i.payload["reject"] ? `${L("Reject", "거절")}: ${esc(this.tx(String(i.payload["reject"])))}` : "",
       expires ? L(`⏱ rejects itself in ${left(expires - this.o.ctx.now())}`, `⏱ ${left(expires - this.o.ctx.now())} 후 자동 거절`) : "",
     ].filter((l) => l.length > 0)
     return lines.join("\n")
@@ -249,7 +257,7 @@ export class TelegramBridge {
     const { store } = this.o.ctx
     const config = this.o.ctx.config()
     const running = store.openSessions()
-    const interrupts = (() => { try { return readControl(this.o.ctx.root) } catch { return [] } })()
+    const interrupts = activeControl(this.o.ctx.root)
     const open = store.allTickets().filter((t) => !["done", "declined", "rolled_back"].includes(t.state))
     const blocked = open.filter((t) => t.state === "blocked")
     const spend = store.spentAll(this.o.ctx.now() - 86_400_000)
@@ -259,10 +267,10 @@ export class TelegramBridge {
       L(`Inbox: ${store.inboxOpen().length} · Open tickets: ${open.length}${blocked.length ? ` (${blocked.length} blocked)` : ""} · Running: ${running.length}`,
         `인박스: ${store.inboxOpen().length} · 열린 티켓: ${open.length}${blocked.length ? ` (막힘 ${blocked.length})` : ""} · 실행 중: ${running.length}`),
       budgetMode(config) === "advisory"
-        ? L(`Spent 24h: $${spend.toFixed(2)} · Month: $${store.spentAll(this.monthStart(config)).toFixed(2)} (API-rate equivalent)`,
-            `24시간 지출: $${spend.toFixed(2)} · 이달: $${store.spentAll(this.monthStart(config)).toFixed(2)} (API 단가 환산)`)
-        : L(`Spent 24h: $${spend.toFixed(2)} · Month: $${store.spentAll(this.monthStart(config)).toFixed(2)} of $${config.budget.monthly_usd}`,
-            `24시간 지출: $${spend.toFixed(2)} · 이달: $${config.budget.monthly_usd} 중 $${store.spentAll(this.monthStart(config)).toFixed(2)}`),
+        ? L(`Spent 24h: $${spend.toFixed(2)} · Month: $${store.spentAll(monthStart(config, this.o.ctx.now())).toFixed(2)} (API-rate equivalent)`,
+            `24시간 지출: $${spend.toFixed(2)} · 이달: $${store.spentAll(monthStart(config, this.o.ctx.now())).toFixed(2)} (API 단가 환산)`)
+        : L(`Spent 24h: $${spend.toFixed(2)} · Month: $${store.spentAll(monthStart(config, this.o.ctx.now())).toFixed(2)} of $${config.budget.monthly_usd}`,
+            `24시간 지출: $${spend.toFixed(2)} · 이달: $${config.budget.monthly_usd} 중 $${store.spentAll(monthStart(config, this.o.ctx.now())).toFixed(2)}`),
       interrupts.length ? `⚠️ ${L("Interrupts", "인터럽트")}: ${interrupts.map((i) => `${i.level} ${i.target}`).join(", ")}` : L("No interrupts", "인터럽트 없음"),
       ...running.map((r) => `· ${esc(r.role)} ${L("on", "→")} <code>${esc(r.ticket_id)}</code>`),
     ].join("\n")
@@ -276,7 +284,7 @@ export class TelegramBridge {
     const L = this.L()
     const policy = quotaPolicy(config)
     const lines: Array<string> = []
-    for (const id of Object.keys(config.engines) as Array<"claude" | "codex">) {
+    for (const id of Object.keys(config.engines) as Array<EngineId>) {
       const q = readQuota(store, id)
       if (!q) { lines.push(`<b>${id}</b>: ${L("no reading yet (the supervisor polls every 5 minutes)", "아직 읽은 값 없음 (슈퍼바이저가 5분마다 폴링)")}`); continue }
       const v = quotaVerdict(q, policy, now)
@@ -303,7 +311,7 @@ export class TelegramBridge {
   private auditCard(t: { id: string; title: string; department: string; action: string | null; goal: string; done_criteria: ReadonlyArray<string>; note: string | null }): string {
     const L = this.L()
     const { files } = ticketFiles(this.o.ctx, t.id)
-    const senior = [...this.o.ctx.store.events(t.id)].reverse().find((e) => e.to_state === "ready_for_verification" && e.note)?.note ?? t.note ?? ""
+    const senior = handoffEvent(this.o.ctx.store, t.id)?.note
     return [
       `🧾 <b>${L("Audit", "감사")}</b> <code>${esc(t.id)}</code> — ${esc(this.tx(t.title))}`,
       `${esc(t.department)}${t.action ? ` · <code>${esc(t.action)}</code>` : ""}`,
@@ -346,13 +354,6 @@ export class TelegramBridge {
     } else if (p.note) lines.push(esc(p.note.slice(0, 600)))
     lines.push(`<i>${L("Nothing changes until you tap Apply.", "적용을 누르기 전에는 아무것도 바뀌지 않습니다.")}</i>`)
     return lines.join("\n")
-  }
-
-  private monthStart(config: CompanyConfig): number {
-    const now = this.o.ctx.now()
-    const parts = new Intl.DateTimeFormat("en-US", { timeZone: config.company.timezone, year: "numeric", month: "numeric" }).formatToParts(new Date(now))
-    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0)
-    return Date.UTC(get("year"), get("month") - 1, 1)
   }
 
   /** One text command from the Operator → reply text. Exposed for tests. */
@@ -412,7 +413,7 @@ export class TelegramBridge {
       case "/lang": {
         const want = rest[0]?.toLowerCase()
         if (want !== "en" && want !== "ko") return `${L("Usage", "사용법")}: /lang en|ko (${L("now", "현재")}: ${this.lang()})`
-        this.o.ctx.saveConfig({ ...config, company: { ...config.company, language: want } }, `language: ${want}`)
+        this.o.ctx.saveConfig({ ...config, company: { ...config.company, language: want } }, `language: ${want}`, config)
         return want === "ko" ? "이제 한국어로 보냅니다." : "Messages are in English now."
       }
       case "/ask":
@@ -447,7 +448,7 @@ export class TelegramBridge {
       case "/inbox": {
         const items = store.inboxOpen()
         if (items.length === 0) return L("Inbox is empty.", "인박스가 비었습니다.")
-        for (const i of items) await this.send(this.renderItem(i.id) ?? "", { reply_markup: this.buttons(i.id) })
+        for (const i of items) await this.send(this.renderItem(i.id) ?? "", { reply_markup: this.buttons(i) })
         return L(`${items.length} waiting.`, `${items.length}건 대기 중.`)
       }
       case "/approve":
@@ -502,7 +503,7 @@ export class TelegramBridge {
       case "/resume": {
         const target = rest[0] ?? "*"
         if (config.projects.find((p) => p.id === target)?.paused) return run({ kind: "project_pause", id: target, paused: false }, () => L(`Project ${esc(target)} resumed.`, `프로젝트 ${esc(target)} 재개됨.`))
-        const active = (() => { try { return readControl(this.o.ctx.root) } catch { return [] } })().filter((i) => i.target === target)
+        const active = activeControl(this.o.ctx.root).filter((i) => i.target === target)
         if (active.length === 0) return L(`Nothing to resume on ${esc(target)}.`, `${esc(target)}에 재개할 것이 없습니다.`)
         for (const i of active) await act(this.o.ctx, { kind: "resume", level: i.level, target: i.target })
         return L(`Resumed ${active.map((i) => i.level).join(", ")} on ${esc(target)}.`, `${esc(target)}의 ${active.map((i) => i.level).join(", ")} 재개됨.`)
@@ -547,7 +548,7 @@ export class TelegramBridge {
           const r = await act(this.o.ctx, { kind: "grade", id, verdict })
           result = `${r["agreement"] ? "🟢" : "🟠"} ${L(`you: ${verdict} · judge: ${String(r["judge"])} — ${r["agreement"] ? "agree" : "disagree"}`, `당신: ${verdict === "approve" ? "통과" : "반려"} · 심판: ${String(r["judge"])} — ${r["agreement"] ? "일치" : "불일치"}`)}`
           const left = auditSample(this.o.ctx)
-          if (left.length === 0) { await act(this.o.ctx, { kind: "audit_done" }); await this.send(L("🧾 Weekly audit complete. Graduation and improvement stay unfrozen.", "🧾 이번 주 감사 완료. 승격·개선이 계속 돌아갑니다.")) }
+          if (left.length === 0) { await act(this.o.ctx, { kind: "audit_done" }); await this.send(L("🧾 Weekly audit complete.", "🧾 이번 주 감사 완료.")) }
         } catch (e) {
           result = `⚠️ ${e instanceof ActionError ? e.message : String(e)}`
         }

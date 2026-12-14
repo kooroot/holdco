@@ -11,7 +11,7 @@ const mk = () => {
 describe("transitions", () => {
   test("every state is reachable and every non-end state has a way out", () => {
     const reachable = new Set<string>(["new"])
-    for (const [from, tos] of Object.entries(TRANSITIONS)) for (const to of tos) reachable.add(to)
+    for (const tos of Object.values(TRANSITIONS)) for (const to of tos) reachable.add(to)
     for (const st of TICKET_STATES) expect(reachable.has(st)).toBe(true)
     for (const st of TICKET_STATES) if (!["declined", "rolled_back"].includes(st)) expect(TRANSITIONS[st].length).toBeGreaterThan(0)
   })
@@ -41,6 +41,30 @@ describe("leases", () => {
     s.setFlag(id, "interrupt:L2:engineering", 20)
     expect(s.acquireLease(id, "triaged", "c", 1000, 30)).toBe(false)
   })
+  test("canary scores follow the production lease when a retry changes release", () => {
+    const { s, id } = mk()
+    try {
+      s.transition(id, "triaged", "ceo", "ok", 2)
+      for (const [release, at, verdict] of [["rc-1", 5, "reject"], ["r0", 10, "approve"]] as const) {
+        const producer = `senior-${release}`
+        const session = { id: producer, ticket_id: id, parent_session: null, role: "engineering-senior", kind: "senior", department: "engineering",
+          engine: "claude", model: "m", started_at: at, worktree: null, boot_id: "b", release }
+        const end = { ended_at: at + 1, status: "success", turns: 1, cost_usd: 0, cost_source: "sdk", report: null }
+        expect(s.acquireLease(id, release === "rc-1" ? "triaged" : "rejected", producer, 1000, at)).toBe(true)
+        s.startSession(session)
+        s.startSession({ ...session, id: `child-${release}`, parent_session: producer, kind: "junior_worker" })
+        s.endSession(`child-${release}`, end)
+        s.endSession(producer, end)
+        s.transition(id, "ready_for_verification", session.role, "submitted", at + 1)
+        s.releaseLease(id, producer)
+        s.addVerdict({ ticket_id: id, session_id: `judge-${release}`, at: at + 2, verdict, overall: 2, confidence: "high", payload: {} })
+        s.transition(id, verdict === "reject" ? "rejected" : "verified", "verification", verdict, at + 2)
+      }
+      expect(s.canarySample("rc-1", 3)).toEqual({ sessions: 1, verdicts: 1, reject_rate: 1 })
+      expect(s.canarySample("r0", 3)).toEqual({ sessions: 1, verdicts: 1, reject_rate: 0 })
+      expect(s.canarySample("rc-1", 6)).toEqual({ sessions: 0, verdicts: 0, reject_rate: null })
+    } finally { s.close() }
+  })
   test("reaping an expired lease requeues with an attempt; past max_attempts it blocks", () => {
     const { s, id } = mk()
     s.transition(id, "triaged", "ceo", "ok", 2)
@@ -57,18 +81,24 @@ describe("leases", () => {
 })
 
 describe("inbox, labels, demotions", () => {
-  test("inbox items decide once; stats count handling time", () => {
+  test("inbox items decide once and preserve the decision time", () => {
     const { s, id } = mk()
     const n = s.inboxAdd("t3", id, { title: "x" }, 100)
     s.inboxDecide(n, "approved", "ok", 400)
     s.inboxDecide(n, "rejected", "again", 500)
-    expect(s.inboxItem(n)?.status).toBe("approved")
-    expect(s.inboxStats(0)).toEqual({ opened: 1, decided: 1, medianHandlingMs: 300 })
+    expect(s.inboxItem(n)).toMatchObject({ status: "approved", created_at: 100, decided_at: 400 })
   })
   test("labels record agreement; demotions are idempotent", () => {
     const { s, id } = mk()
-    s.addLabel({ ticket_id: id, action: "code.merge.app", at: 1, agreement: true, operator_verdict: "approve" })
-    s.addLabel({ ticket_id: id, action: "code.merge.app", at: 2, agreement: false, operator_verdict: "reject" })
+    const record = (id: string, grade: "approve" | "reject", at: number) => {
+      s.db.run("UPDATE tickets SET action = 'code.merge.app' WHERE id = ?", [id])
+      s.addVerdict({ ticket_id: id, session_id: "v", at, verdict: "approve", overall: 4, confidence: "high", payload: {} })
+      s.addLabel(s.ticket(id)!, s.verdictFor(id)!, grade, at)
+    }
+    record(id, "approve", 1)
+    expect(() => record(id, "reject", 2)).toThrow("already graded")
+    const t = s.createTicket({ department: "engineering", title: "other", goal: "g", why: "w", done_criteria: ["a"], opened_by: "operator", now: 2 })
+    record(t.id, "reject", 2)
     expect(s.labels("code.merge.app").map((l) => l.agreement)).toEqual([1, 0])
     s.demote("code.merge.app", "x", 1)
     s.demote("code.merge.app", "y", 2)
@@ -270,7 +300,7 @@ describe("what was judged is on record (D90)", () => {
     const t = s.createTicket({ department: "engineering", title: "t", goal: "g", why: "w", done_criteria: ["a"], opened_by: "operator", project: "app", now: 1 })
     s.addVerdict({ ticket_id: t.id, session_id: "old", at: 1, verdict: "approve", overall: 4, confidence: "high", payload: {} })
     expect(s.verdictFor(t.id)).toMatchObject({ commit_sha: null, statement: null }) // a verdict from before subjects were recorded
-    s.setSubject(t.id, { commit_sha: "abc", statement: statementHash(t) })
+    s.setSubject(t.id, { base_sha: "base", commit_sha: "abc", action: t.action, project: t.project, statement: statementHash(t) })
     s.addCheckRun({ ticket_id: t.id, session_id: "s1", at: 2, name: "verify", command: "bun test", passed: false, ran: true, exit_code: 1, duration_ms: 1200, commit_sha: "abc", statement: statementHash(t), overlaid: ["scripts/check.sh"], tail: "1 fail", sandbox: "bwrap" })
     s.addVerdict({ ticket_id: t.id, session_id: "judge-session", at: 3, verdict: "approve", overall: 4, confidence: "high", payload: {} })
     expect(s.verdictFor(t.id)).toMatchObject({ commit_sha: "abc", statement: statementHash(t) })

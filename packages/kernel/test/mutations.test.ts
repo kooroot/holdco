@@ -42,10 +42,15 @@ describe("the mutation table (D95)", () => {
     const noticed = { name: "x", decision: "D0", file: self, find: "MARKER-" + "ONE: rewritten", replace: "MARKER-" + "ONE: changed", test: self, match: "the probe the runner aims at" }
     expect(runMutation(root, { ...noticed, match: "every row still applies" }).outcome).toBe("ESCAPED")
     expect(runMutation(root, noticed).outcome).toBe("CAUGHT")
+    const slow = runMutation(root, {
+      ...noticed, find: "// PROBE-" + "DELAY", replace: "await Bun.sleep(500)",
+    })
+    expect(slow).toMatchObject({ outcome: "STALE", detail: expect.stringContaining("timed out") })
     expect(read(self)).toBe(before)
   })
 
-  test("the probe the runner aims at: passes only while this file still carries its marker unchanged", () => {
+  test("the probe the runner aims at: passes only while this file still carries its marker unchanged", async () => {
+    // PROBE-DELAY
     expect(read(self).split("MARKER-" + "ONE: rewritten by").length - 1).toBe(1)
-  })
+  }, 100)
 })

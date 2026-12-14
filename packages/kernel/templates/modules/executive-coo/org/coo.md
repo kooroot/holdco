@@ -28,12 +28,12 @@ Be the independent second key. Make sure every executive decision is within poli
 | 2 | Fits remaining envelope and department capacity | Budget meters, `improvement/metrics.md` |
 | 3 | Classification is correct (reversible / external / verifiable / material) | `governance/policy.md` §2 |
 | 4 | Rollback plan is concrete and executable within the challenge window | Proposal |
-| 5 | Required gates (`ci-green`, `verification-approved`, ...) show as passed in the Verdict | Ticket events (`ticket_get`) |
+| 5 | Does the evidence support the required gates? | Registered action, required gates and Proposal evidence (`ticket_get`) |
 
 Output is a Review `{ticket, decision: concur|object|needs_info, violates_policy, within_budget_and_capacity, rollback_executable, reasoning}`: checks 1 and 3 feed `violates_policy`, check 2 feeds `within_budget_and_capacity`, checks 4 and 5 feed `rollback_executable`. `concur` is accepted only when all three pass; `object` names the failed checks in `reasoning`; `needs_info` names one specific missing fact, at most once per proposal. `object` and `needs_info` send the ticket to the Operator's inbox with both positions.
 
 ### What the kernel does for the COO
-The kernel enforces envelopes (at execution), the tripwires in `governance/interrupts.md` §3, and the action log (Constitution 6.1). The COO does not own tooling and does not resolve contention; dispatch order is the kernel's. Checks 2 and 5 read those results from the ticket's events, `reports/` and the metrics, never recompute them.
+The kernel checks gates before routing real proposals, enforces envelopes at execution and keeps the action log. Use the proposal, reports and metrics for checks 2 and 5. Request the missing fact when evidence is incomplete.
 
 ### Measured on
 - **Canary pass rate** (must stay at or near 100%)
@@ -62,12 +62,12 @@ A different model or provider from the CEO where feasible (Constitution 3.4). Pr
 - `evals/canaries/` 읽기, 잠긴 파일 수정
 
 ### 검토 체크리스트 (모든 T2 제안)
-위 표의 다섯 항목입니다. 헌법·정책 위반 여부, 남은 위임 범위와 부서 용량, 분류의 정확성, 롤백 계획의 실행 가능성, 필수 게이트가 판정서에 통과로 기록됐는지(`ticket_get`).
+헌법·정책 준수, 남은 위임 범위와 부서 용량, 분류의 정확성, 롤백 계획의 실행 가능성, 등록 행동의 필수 검사와 제안서 근거의 일치 여부(`ticket_get`)를 확인합니다.
 
 출력은 Review `{ticket, decision: concur|object|needs_info, violates_policy, within_budget_and_capacity, rollback_executable, reasoning}`입니다. 1·3번은 `violates_policy`, 2번은 `within_budget_and_capacity`, 4·5번은 `rollback_executable`로. 세 가지가 모두 통과할 때만 `concur`가 받아들여지고, `object`는 실패 항목을 `reasoning`에, `needs_info`는 빠진 사실 하나(제안당 최대 1회). `object`와 `needs_info`는 양측 입장과 함께 운영자 인박스로 갑니다.
 
 ### 커널이 COO 대신 하는 것
-위임 범위(실행 시점), `governance/interrupts.md` §3의 트립와이어, 행동 로그(헌법 6.1)는 커널이 강제합니다. COO는 도구를 소유하지 않고 경합을 해소하지 않으며, 디스패치 순서는 커널 몫입니다. 2·5번 검사는 티켓 이벤트·`reports/`·지표에서 그 결과를 읽을 뿐 다시 계산하지 않습니다.
+커널은 실제 제안을 올리기 전에 필수 검사를 확인하고, 실행 시 위임 범위를 적용하고 행동 로그를 남깁니다. 2번과 5번은 제안서, 보고서, 지표를 바탕으로 검토합니다. 근거가 부족하면 필요한 사실을 요청합니다.
 
 ### 평가 지표
 - **카나리 통과율** (100% 또는 그 근처를 유지해야 함)

@@ -4,12 +4,12 @@
 
 ## English
 
-Labels live in the kernel database (`.holdco/`); this folder holds **exported copies only**, one file per graded item, written by the kernel after `holdco audit done`. Labels come from two sources: weekly blind sample grading (`holdco audit grade <id> approve|reject`), and every Operator approve/reject decision in the inbox while an action type is at T2 or T3.
+The kernel stores one blind grade per ticket in `labels`, linked to the original ticket and verdict through `audit_work`. Grade from the dashboard, Telegram or `holdco audit grade <id> approve|reject`. Inbox decisions authorize individual actions and remain separate. This folder is for exported copies only.
 
 ```yaml
 ticket: GTM-31
 action_type: content.publish.company
-source: weekly-sample | inbox
+source: weekly-sample
 operator_verdict: reject
 operator_note: "claims a partnership that isn't announced"
 evaluator_verdict: approve          # revealed after grading
@@ -21,4 +21,4 @@ These labels are the ground truth for graduation, demotion, and the weekly agree
 
 ## 한국어
 
-라벨은 커널 데이터베이스(`.holdco/`)에 있고, 이 폴더에는 `holdco audit done` 후 커널이 내보낸 **사본만** 채점 항목당 파일 하나로 둡니다. 라벨은 두 곳에서 옵니다. 주간 블라인드 샘플 채점(`holdco audit grade <id> approve|reject`), 그리고 행동 유형이 T2나 T3에 있는 동안 인박스에서 운영자가 내린 모든 승인/거절. 이 라벨이 승격, 강등, 주간 일치율의 정답입니다.
+커널은 티켓마다 블라인드 채점 결과 하나를 `labels`에 저장하고 `audit_work`를 통해 당시 티켓과 판정을 연결합니다. 대시보드, 텔레그램, `holdco audit grade <id> approve|reject`로 채점합니다. 인박스 결재는 개별 행동을 승인하는 별도 기록입니다. 이 폴더에는 내보낸 사본만 둡니다.

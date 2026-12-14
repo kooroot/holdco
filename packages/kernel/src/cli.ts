@@ -6,11 +6,18 @@
  *   holdco init <dir> [--preset p] [--github h] [--project repo] [--name n] [--no-git]
  *                                        Create a company repository (see also: bunx create-holdco)
  *   holdco doctor [--dir d]                Preflight; launchers must refuse to start agents unless it passes
- *   holdco smoke [--cap usd] [--minutes n] One real ticket end to end with a hard per-session cap
+ *   holdco smoke [--cap usd] [--minutes n] One diagnostic branch with a requested budget per session
  *   holdco dashboard [--port n] [--open]  The Operator's console (inbox, tickets, audit, quality, releases, spend, controls)
  *   holdco telegram [setup]               Pair the Telegram bot with your chat; run the bridge without the supervisor
  *   holdco build-hook [--dir d]            Compile the enforcement hook into <dir>/.claude/hooks/
  *   holdco config check <company.yaml>     Validate a configuration, including composition rules
+ *   holdco config status|recover          Inspect or recover an interrupted Git and DB change
+ *   holdco swarm [id] [--json]           Inspect investigations, decisions and measured outcomes
+ *   holdco documents [ticket]             List or read verified internal reports and drafts
+ *   holdco receipts [id]                  Inspect payment and refund evidence
+ *   holdco reconcile [id]                 Look up pending proof without repeating an effect
+ *   holdco pilot baseline                 Summarize the last two complete local seven-day windows
+ *   holdco pilot start|report <project>    Measure two weeks of supervised operation
  *   holdco engines [show|check|update|revert|verify|resume] [--dir d]  What each engine guarantees; the client it runs on; an engine that is waiting out a fault
  *   holdco validate brief|return <file> [--brief f]
  *   holdco presets                          List presets
@@ -23,12 +30,17 @@ import { spawnSync } from "node:child_process"
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as NodePath from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { Cause, Effect, Exit, Schema } from "effect"
 import { assignments, authMode, CompanyConfig, ENGINE_IDS, type EngineId, Preset, ROLE_KINDS } from "./config/company.ts"
 import { loadOperatorEnv } from "./cli/env.ts"
 import { createFromAnswers, runWizard, WizardFailed } from "./cli/wizard.ts"
 import { compensations } from "./engine/compensation.ts"
 import { decideSandbox } from "./supervisor/sandbox.ts"
+import { readCanaries } from "./supervisor/canaries.ts"
+import { committedStrategy } from "./supervisor/org.ts"
+import { objectives } from "./supervisor/portfolio.ts"
+import { writeControl } from "./supervisor/control.ts"
 import type { Engine } from "./engine/types.ts"
 import { Brief } from "./protocol/brief.ts"
 import { Return } from "./protocol/return.ts"
@@ -102,8 +114,9 @@ const renderExample = (preset: string): string => {
   if (!r.ok) throw new Error(`${preset}: ${r.errors.join("; ")}`)
   return renderCompanyYaml(r.config, preset)
 }
+// Bun versions differ in whitespace and the layout of empty lists. Compare the actual configuration.
 const staleExamples = () =>
-  presetNames().filter((p) => !existsSync(examplePath(p)) || readFileSync(examplePath(p), "utf8") !== renderExample(p))
+  presetNames().filter((p) => !existsSync(examplePath(p)) || !isDeepStrictEqual(Bun.YAML.parse(readFileSync(examplePath(p), "utf8")), Bun.YAML.parse(renderExample(p))))
 
 // ── config ─────────────────────────────────────────────────────────────────
 
@@ -170,6 +183,10 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
   const add = (name: string, ok: boolean, note?: string, warn = false) =>
     checks.push({ name, ok, ...(warn ? { warn } : {}), ...(note === undefined ? {} : { note }) })
 
+  const { assertSettled } = await import("./config/commit.ts")
+  try { assertSettled(dir); add("settings are settled", true) }
+  catch (error) { add("settings are settled", false, String(error)) }
+
   const { config, errors } = decodeConfig(NodePath.join(dir, "company.yaml"))
   add("company.yaml is valid", config !== undefined, errors.join("; ") || undefined)
 
@@ -192,8 +209,12 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
   if (executable) {
     const scratch = mkdtempSync(NodePath.join(tmpdir(), "holdco-doctor-"))
     try {
+      // Probe a healthy, idle company independently of the real company's interrupts.
+      mkdirSync(NodePath.join(scratch, "control"))
+      writeControl(scratch, [])
       const run = (input: string) =>
         spawnSync(hookBin, [], {
+          cwd: scratch,
           input,
           env: { PATH: process.env["PATH"] ?? "", HOLDCO_COMPANY_ROOT: scratch, AGENT_ID: "engineering-senior", AGENT_DEPT: "engineering" },
           encoding: "utf8",
@@ -235,13 +256,18 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
         }
       }
       const e = config.engines[id]
-      if (authMode(e) === "api_key") {
+      if (authMode(e, id) === "api_key") {
         const auth = e?.auth_env
         add(`engine '${id}' API key (${auth})`, auth !== undefined && (process.env[auth] ?? "") !== "", "set it in the env file the service loads")
       } else if (typeof engine !== "string" && engine.loginStatus !== undefined) {
         const { sessionEnv } = await import("./supervisor/supervisor.ts")
         const r = await engine.loginStatus(sessionEnv(config, id, process.env))
-        add(`engine '${id}' subscription, as a session sees it: ${r.name}`, r.ok, r.ok ? undefined : `${r.detail ?? ""}; for headless use run \`claude setup-token\` and put CLAUDE_CODE_OAUTH_TOKEN in the env file`.replace(/^; /, ""))
+        const hint = id === "claude"
+          ? "for headless use run `claude setup-token` and put CLAUDE_CODE_OAUTH_TOKEN in the env file"
+          : id === "agy"
+            ? "run `agy login` as the Operator"
+            : "run `codex login` as the Operator"
+        add(`engine '${id}' subscription, as a session sees it: ${r.name}`, r.ok, r.ok ? undefined : `${r.detail ?? ""}; ${hint}`.replace(/^; /, ""))
         // D72: the plan's rate-limit windows are the company's real budget; the supervisor polls them and pauses an engine past budget.quota.pause_at
         if (r.ok && engine.quota) {
           try {
@@ -273,7 +299,7 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
       add(`project '${p.id}' is a git repository (${p.path})`, existsSync(NodePath.join(abs, ".git")), "holdco project add <path>, or fix projects[].path")
       if (existsSync(NodePath.join(abs, ".git"))) {
         const { hasCommits, defaultBranch } = await import("./supervisor/worktrees.ts")
-        add(`project '${p.id}' has a commit to branch from (${hasCommits(abs) ? defaultBranch(abs) : "empty"})`, hasCommits(abs), "the kernel makes an empty first commit when the first ticket starts; or commit something yourself", true)
+        add(`project '${p.id}' has a commit to branch from (${hasCommits(abs) ? defaultBranch(abs) : "empty"})`, hasCommits(abs), "smoke requires an existing commit. Ordinary work makes the first commit with eligible project files", true)
       }
     }
     if (config.projects.length === 0) add("a project is registered", false, "holdco project add ../your-repo; departments cannot work without one", true)
@@ -286,27 +312,48 @@ const doctor = async (dir: string): Promise<Array<Check>> => {
       }
     }
     {
-      const { executorCommandExists } = await import("./supervisor/executors.ts")
+      const { commandVersion } = await import("./supervisor/artifacts.ts")
       for (const [id, ex] of Object.entries(config.executors ?? {})) {
         const cwd = ex.cwd === "company" ? dir : NodePath.resolve(dir, config.projects[0]?.path ?? ".")
-        add(`executor '${id}' command is runnable (${ex.command[0]})`, executorCommandExists(ex.command, cwd, process.env), "the first argv element must be an executable path or on PATH")
-        if (ex.postcheck) add(`executor '${id}' postcheck is runnable (${ex.postcheck[0]})`, executorCommandExists(ex.postcheck, cwd, process.env), "postcheck must be a read-only health/recovery probe")
+        for (const kind of ["command", "undo", "receipt", "postcheck"] as const) {
+          const argv = ex[kind]
+          if (!argv) continue
+          const label = `executor '${id}' ${kind} is runnable (${argv[0]})`
+          try {
+            commandVersion(argv, cwd, process.env)
+            add(label, true)
+          } catch (e) { add(label, false, e instanceof Error ? e.message : String(e)) }
+        }
         for (const name of ex.env ?? []) add(`executor '${id}' env ${name} is set`, (process.env[name] ?? "") !== "", "set it in the env file the service loads", true)
         const action = config.actions.find((a) => a.id === id)
-        if (action?.gates.includes("rollback-tested")) add(`executor '${id}' has an undo (gate rollback-tested)`, ex.undo !== undefined, "add executors.<id>.undo or drop the gate")
+        if (action?.gates.includes("rollback-tested")) {
+          add(`executor '${id}' has an undo (gate rollback-tested)`, ex.undo !== undefined, "add executors.<id>.undo or drop the gate")
+        }
       }
     }
-    const strategy = NodePath.join(dir, "governance", "strategy.md")
-    const strategyText = existsSync(strategy) ? readFileSync(strategy, "utf8") : ""
-    add("governance/strategy.md names a real objective", strategyText.length > 0 && !/\| 1 \| \(example\)/.test(strategyText), "replace the example objective; the CEO allocates against this file", true)
+    if (config.actions.some((a) => a.gates.includes("rollback-tested"))) {
+      for (const p of config.projects) {
+        add(`${p.id} has a rollback-tested exercise`, !!p.checks?.["rollback-tested"],
+          `deployments requiring this gate are blocked. Register holdco project check ${p.id} rollback-tested <command>`, true)
+      }
+    }
+    for (const a of config.actions) {
+      if (a.max_cost_usd === undefined && config.envelopes.some((e) => e.id === a.envelope && e.unit === "usd")) {
+        add(`'${a.id}' has a maximum USD charge`, false, "T3 for every execution until the Operator declares max_cost_usd on the action", true)
+      }
+    }
+    const { ready, unmeasured } = objectives(committedStrategy(dir))
+    add("governance/strategy.md names a real objective", ready.length > 0, unmeasured.length
+      ? "commit a measurable target for a growth test. Without a target the swarm can only investigate the baseline."
+      : "commit a numbered objective and a measurable target in governance/strategy.md", true)
     if (config.modules.departments.includes("gtm")) {
       const voice = NodePath.join(dir, "evals", "rubrics", "gtm-voice.md")
       add("gtm voice guide has no placeholders", existsSync(voice) && !/<[a-z -]+>/.test(readFileSync(voice, "utf8")), "fill evals/rubrics/gtm-voice.md or GTM output is cannot-score")
     }
     if (config.modules.executive === "ceo+coo") {
-      const canaries = NodePath.join(dir, "evals", "canaries")
-      const n = existsSync(canaries) ? readdirSync(canaries).filter((f) => f.endsWith(".json")).length : 0
-      add(`canary proposals present (${n})`, n > 0, "add Proposal JSON files under evals/canaries/ or the COO is never tested", true)
+      const { valid, invalid } = readCanaries(dir, config)
+      add(`canary proposals present (${valid.length})`, valid.length > 0 && invalid.length === 0,
+        invalid.length ? `invalid canary or unregistered action: ${invalid.join(", ")}` : "add Proposal JSON files with an action under evals/canaries/ or the COO is never tested", true)
     }
     if (config.engines.codex) {
       const { codexClientGap, EXAMPLE_PRICES, PRICES_CHECKED_ON } = await import("./config/models.ts")
@@ -376,7 +423,7 @@ switch (cmd) {
     const name = flag("name")
     const project = flag("project")
     const checkout = checkoutDir
-    if (checkout) for (const pkg of ["kernel", "engine-claude", "engine-codex"]) spawnSync("bun", ["link"], { cwd: NodePath.join(checkout, pkg), stdio: "pipe" })
+    if (checkout) for (const pkg of ["kernel", "engine-claude", "engine-codex", "engine-agy"]) spawnSync("bun", ["link"], { cwd: NodePath.join(checkout, pkg), stdio: "pipe" })
     const slug = (s: string) => { const r = s.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, ""); return (/^[a-z]/.test(r) ? r : `co-${r}`).slice(0, 32).replace(/-+$/, "") || "my-co" }
     let result: ReturnType<typeof scaffold>
     try { result = scaffold({
@@ -412,6 +459,20 @@ switch (cmd) {
     break
   }
   case "config": {
+    if (sub === "status" || sub === "recover") {
+      const dir = instanceDir()
+      const { describeEdit, inspectEdit } = await import("./config/commit.ts")
+      const { Store } = await import("./store/store.ts")
+      try {
+        const pending = describeEdit(dir)
+        if (!pending) { console.log("no pending settings edit"); break }
+        if (pending.sql && !Store.exists(dir)) fail("settings recovery requires the original company database")
+        const store = pending.sql ? Store.open(dir) : new Store(":memory:")
+        try { console.log(store.db.transaction(() => inspectEdit(dir, store, sub === "recover", pending.id)).immediate()) }
+        finally { store.close() }
+      } catch (e) { fail(e instanceof Error ? e.message : String(e)) }
+      break
+    }
     const file = positional[2]
     if (sub !== "check" || !file) fail("usage: holdco config check <company.yaml>")
     const { errors } = decodeConfig(file as string)
@@ -504,12 +565,15 @@ switch (cmd) {
     break
   }
   default: {
+    const { SaveError } = await import("./config/commit.ts")
+    const { CompanyBusy } = await import("./store/ownership.ts")
+    const { AuditError } = await import("./supervisor/audit.ts")
     const { runOperator, OperatorError } = await import("./cli/operator.ts")
     try {
       const handled = cmd === undefined ? false : await runOperator(cmd, { positional, flag, has }, instanceDir())
-      if (!handled) fail("usage: holdco init | doctor | build-hook | smoke | supervise | dashboard | telegram [setup] | service [install] | observe <file.json> | decision add|revoke|list | improve --now | quota | status | progress | models (= roles) | ticket | inbox | interrupt | resume | audit | digest | release | promote | rollback | project | engines | config check | validate | presets | schemas | examples")
+      if (!handled) fail("usage: holdco init | doctor | pilot | build-hook | smoke | supervise | dashboard | telegram [setup] | service [install] | observe <file.json> | decision add|revoke|list | improve --now | swarm [id] | documents [ticket] | quota | status | progress | models (= roles) | ticket | inbox | interrupt | resume | audit | digest | release | promote | rollback | receipts [id] | reconcile [id] | project | engines | config check|status|recover | validate | presets | schemas | examples")
     } catch (e) {
-      if (e instanceof OperatorError) fail(e.message)
+      if (e instanceof OperatorError || e instanceof AuditError || e instanceof CompanyBusy || e instanceof SaveError) fail(e.message)
       throw e
     }
   }

@@ -139,7 +139,7 @@ export const ProjectCards = ({ S }: { S: Snapshot }) => {
   return <>{S.projects.map((p) => <Card key={p.id} className={cx(st.card(), p.paused && st.paused()).className}><CardHead p={p} S={S} link /></Card>)}</>
 }
 
-const MilestoneRow = ({ m, p, S, first, last }: { m: Milestone; p: Project; S: Snapshot; first: boolean; last: boolean }) => {
+const MilestoneRow = ({ m, S, first, last }: { m: Milestone; S: Snapshot; first: boolean; last: boolean }) => {
   const act = useAct()
   const open = useOpenTicket()
   const [editing, setEditing] = useState(false)
@@ -180,7 +180,7 @@ const Roadmap = ({ p, S }: { p: Project; S: Snapshot }) => {
     <Card className={cx(st.card(), p.paused && st.paused()).className}>
       <div id={p.id} style={{ display: "contents" }}><CardHead p={p} S={S} link={false} /></div>
       <div>
-        {ms.map((m, i) => <MilestoneRow key={m.id} m={m} p={p} S={S} first={i === 0} last={i === ms.length - 1} />)}
+        {ms.map((m, i) => <MilestoneRow key={m.id} m={m} S={S} first={i === 0} last={i === ms.length - 1} />)}
         {loose.length ? (
           <div {...st.ms()}>
             <span {...st.mark()}>?</span>

@@ -115,6 +115,12 @@ for (const [label, cmd] of targets) {
   })
 
   describe(`interrupts (${label})`, () => {
+    test("a missing control file stops the session", () => {
+      rmSync(NodePath.join(project, "control", "interrupts.json"), { force: true })
+      const res = run(cmd, eng, ev("Read", { file_path: "src/a.ts" }))
+      expect(res.exitCode).toBe(2)
+      expect(res.stderr.toString()).toContain("INTERRUPT")
+    })
     for (const [name, expected, json, env] of interruptCases) {
       test(name, () => {
         setInterrupts(json)

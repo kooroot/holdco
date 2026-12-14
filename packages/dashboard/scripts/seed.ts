@@ -3,7 +3,7 @@
 import { appendSessionEvent } from "../../kernel/src/supervisor/journal.ts"
 import type { SessionEvent } from "../../kernel/src/engine/types.ts"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import * as NodePath from "node:path"
 import { Schema } from "effect"
 import { CompanyConfig } from "../../kernel/src/config/company.ts"
@@ -12,8 +12,11 @@ import { statementHash, Store } from "../../kernel/src/store/store.ts"
 import { startDashboard } from "../../kernel/src/dashboard/server.ts"
 import { startAsk } from "../../kernel/src/supervisor/ask.ts"
 import type { Engine } from "../../kernel/src/engine/types.ts"
-const base = process.env["SEED_DIR"] ?? `${process.env["TMPDIR"] ?? "/tmp"}/holdco-seed`
-rmSync(base, { recursive: true, force: true }); mkdirSync(base)
+const parent = process.env["SEED_DIR"] ?? process.env["TMPDIR"] ?? "/tmp"
+mkdirSync(parent, { recursive: true })
+const base = mkdtempSync(NodePath.join(parent, "holdco-seed-"))
+process.on("exit", () => rmSync(base, { recursive: true, force: true }))
+for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => process.exit(0))
 const git = (cwd: string, ...a: string[]) => spawnSync("git", a, { cwd, encoding: "utf8" }).stdout.trim()
 const app = NodePath.join(base, "acme"); mkdirSync(app)
 git(app, "init", "-q", "-b", "main"); git(app, "config", "user.email", "t@t"); git(app, "config", "user.name", "t")
@@ -43,10 +46,10 @@ const t1 = mk({ department: "engineering", title: "Settlement fee applied at che
 store.db.run("UPDATE tickets SET branch='t/ENG-3', approval_stage='inbox', updated_at=? WHERE id=?", [now - 2 * H, t1.id])
 // D90: what the kernel ran for it, against which commit and which criteria
 {
-  const subject = { commit_sha: git(app, "rev-parse", "t/ENG-3"), statement: statementHash(t1) }
+  const subject = { action: t1.action, project: t1.project, base_sha: git(app, "rev-parse", "main"), commit_sha: git(app, "rev-parse", "t/ENG-3"), statement: statementHash(t1) }
   store.setSubject(t1.id, subject)
-  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 60_000, name: "verify", command: "bun test", passed: true, exit_code: 0, duration_ms: 8400, overlaid: [], tail: "12 pass", sandbox: "bwrap", ...subject })
-  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 30_000, name: "e2e", command: "bun run e2e", passed: true, exit_code: 0, duration_ms: 41200, overlaid: [], tail: "3 flows ok", sandbox: "bwrap", ...subject })
+  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 60_000, name: "verify", command: "bun test", passed: true, exit_code: 0, duration_ms: 8400, overlaid: [], tail: "12 pass", ran: true, sandbox: "bwrap", ...subject })
+  store.addCheckRun({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H - 30_000, name: "e2e", command: "bun run e2e", passed: true, exit_code: 0, duration_ms: 41200, overlaid: [], tail: "3 flows ok", ran: true, sandbox: "bwrap", ...subject })
 }
 store.addVerdict({ ticket_id: t1.id, session_id: "v1", at: now - 3 * H, verdict: "approve", overall: 3.6, confidence: "high", payload: { summary: "Fee and currency are applied consistently; the new test covers settle(). Docs updated.", failures: [], gates: [{ gate: "ci-green", passed: true, evidence: "bun test: 12 pass" }] } })
 store.setProposal(t1.id, { ticket: t1.id, title: "Merge settlement fee", decision: "Merge t/ENG-3 into main", goal: "net amount at checkout", alternatives_rejected: ["leave fee implicit"], expected_cost: "$0 (merge)", rollback_plan: "holdco rollback reverts the merge commit", why_now: "blocks the seller onboarding objective", risk: "low; verified, 1 file + test", reversibility: "24h challenge window", evidence: ["verdict approve 3.6/4"] }, false, now - 2 * H)
@@ -92,11 +95,18 @@ for (let i = 0; i < 4; i++) { const d = mk({ department: "engineering", title: [
   store.setMeta("project_status:acme", JSON.stringify({ text: "Checkout works end to end and sellers are paid. The settlement fee is built and verified and waits for your approval to merge; payout history is in progress. Refunds are next. One research question is blocked on which chain launches first.", at: now - 50 * 60_000, by: "ceo" }))
   mk({ department: "engineering", title: "Arcade: leaderboard prototype", goal: "Top ten per game", project: "arcade", state: "triaged", action: "code.merge.app" })
 }
-for (let i = 0; i < 12; i++) store.addLabel({ ticket_id: `OLD-${i}`, action: "code.merge.app", at: now - (i + 1) * 24 * H, agreement: i % 5 !== 0, operator_verdict: "approve" })
-for (let i = 0; i < 6; i++) store.addLabel({ ticket_id: `GTM-${i}`, action: "content.draft", at: now - (i + 1) * 24 * H, agreement: true, operator_verdict: "approve" })
+const graded: string[] = []
+for (let i = 0; i < 18; i++) {
+  const at = now - (10 + i) * 24 * H
+  const t = mk({ department: i < 12 ? "engineering" : "gtm", title: `Past sample ${i + 1}`, goal: "past sample", project: "acme", state: "done", action: i < 12 ? "code.merge.app" : "content.draft", now: at })
+  store.setSubject(t.id, { base_sha: "", commit_sha: "", action: t.action, project: t.project, statement: statementHash(t) })
+  store.addVerdict({ ticket_id: t.id, session_id: `v-old-${i}`, at, verdict: i < 12 && i % 5 === 0 ? "reject" : "approve", overall: 3.5, confidence: "high", payload: {} })
+  store.addLabel(t, store.verdictFor(t.id)!, "approve", at)
+  graded.push(t.id)
+}
 const roles = [["engineering-senior","senior","claude","opus",0.62,6],["verification-senior","verification","codex","gpt-6-astra",0.58,1],["ceo","ceo","claude","opus",0.31,3],["junior-worker","junior_worker","claude","sonnet",0.09,4],["coo","coo","codex","gpt-6.1-sol",0.12,1]] as const
 let n = 0
-for (let d = 0; d < 12; d++) for (const [role, kind, engine, model, cost, turns] of roles) { if (Math.random() < 0.4) continue; const id = `s-${d}-${n++}`; const at = now - d * 24 * H - Math.random() * 20 * H; store.startSession({ id, ticket_id: t1.id, parent_session: null, role, kind, department: kind === "verification" ? "verification" : kind === "ceo" || kind === "coo" ? "executive" : "engineering", engine, model, worktree: null, started_at: at, boot_id: "b", release: "r0" }); const c = cost * (0.6 + Math.random()); store.endSession(id, { ended_at: at + 600_000, status: "success", turns, cost_usd: c, cost_source: engine === "codex" ? "price_table" : "engine", report: { ok: true } }); store.charge({ at: at + 600_000, role, department: kind === "verification" ? "verification" : kind === "ceo" || kind === "coo" ? "executive" : "engineering", project: "acme", session_id: id, usd: c, source: "engine" }) }
+for (let d = 0; d < 12; d++) for (const [role, kind, engine, model, cost, turns] of roles) { if ((d + turns) % 5 < 2) continue; const id = `s-${d}-${n++}`; const at = now - d * 24 * H - (n % 20) * H; store.startSession({ id, ticket_id: t1.id, parent_session: null, role, kind, department: kind === "verification" ? "verification" : kind === "ceo" || kind === "coo" ? "executive" : "engineering", engine, model, worktree: null, started_at: at, boot_id: "b", release: "r0" }); const c = cost * (0.6 + Math.random()); store.endSession(id, { ended_at: at + 600_000, status: "success", turns, cost_usd: c, cost_source: engine === "codex" ? "price_table" : "engine", report: { ok: true } }); store.charge({ at: at + 600_000, role, department: kind === "verification" ? "verification" : kind === "ceo" || kind === "coo" ? "executive" : "engineering", project: "acme", session_id: id, usd: c, source: "engine" }) }
 store.startSession({ id: "s-live", ticket_id: t1.id, parent_session: null, role: "engineering-senior", kind: "senior", department: "engineering", engine: "claude", model: "opus", worktree: null, started_at: now - 7 * 60_000, boot_id: "b", release: "r0" })
 // a journal that keeps growing, so the Live tab has something to follow
 const script: Array<SessionEvent> = [
@@ -115,7 +125,7 @@ const script: Array<SessionEvent> = [
 let k = 0
 const tick = () => { if (k < script.length) { appendSessionEvent(dir, "s-live", script[k] as SessionEvent, Date.now()); k++; setTimeout(tick, k < 4 ? 400 : 2500) } }
 tick()
-store.recordAudit(now - 9 * 24 * H, 10)
+store.recordAudit(now - 9 * 24 * H, graded)
 spawnSync("git", ["tag", "-a", "rc-1", "-m", "candidate"], { cwd: dir })
 store.addRelease("rc-1", now - 20 * H, now + 52 * H, "IMP-4: tighter delegation brief for seniors", "candidate")
 store.logAction({ at: now - 30 * H, actor: "kernel", ticket_id: "ENG-4", action: "code.merge.app", effective_tier: "T2", forced_by: [], inputs: {}, outputs: {}, undo: { kind: "revert-merge", repo: app, base: "main", merge: "abc" } })
@@ -133,7 +143,7 @@ const seedEngine: Engine = { id: "claude", capabilities: {} as Engine["capabilit
   ask: async (req) => { await Bun.sleep(2500); console.error(`--- ask context (${req.prompt.length} chars) ---`); return { costUsd: 0.31, output: /first|먼저|티켓|open/i.test(req.prompt.split("THE OPERATOR NOW SAYS:")[1] ?? "")
     ? { answer: `Prepared two changes for you to confirm: ${t1.id} goes to the front of the queue, and a new ticket covers refunds.`, proposals: [{ kind: "set_priority", summary: `${t1.id}: priority 1`, ticket: t1.id, inbox_id: 0, decision: "", department: "", project: "", title: "", goal: "", criteria: [], priority: 1, note: "" }, { kind: "open_ticket", summary: "Open a ticket for refunds on acme", ticket: "", inbox_id: 0, decision: "", department: "engineering", project: config.projects[0]!.id, title: "Refund a settled payment", goal: "A seller can refund a settled payment in full or in part", criteria: ["a full refund returns the net amount and the fee", "a partial refund is capped at what is left", "tests cover both"], priority: 2, note: "" }] }
     : { answer: `acme is about a third of the way through what has a ticket: ${t1.id} is waiting on your approval in the inbox, ${t2.id} is in verification, and nothing is blocked on the plan limits.\n\nWhat moves it: approve inbox #1 and ${t1.id} merges within a tick.`, proposals: [] } } } }
-const seedDeps = { root: dir, config: () => config, store, now: () => Date.now(), engines: new Map([["claude" as const, seedEngine]]), env: () => ({}) }
+const seedDeps = { root: dir, config: () => config, store, now: () => Date.now(), engines: new Map([["claude" as const, seedEngine]]), allowance: () => 5, env: () => ({}) }
 const dash = startDashboard({ root: dir, config: () => config, store, now: () => Date.now(), saveConfig: () => {}, assistant: { ask: (text, channel) => startAsk(seedDeps, text, channel) } }, Number(process.env["PORT"] ?? 7118))
 console.log(dash.url)
 await new Promise(() => {})

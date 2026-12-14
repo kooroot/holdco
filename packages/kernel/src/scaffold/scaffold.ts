@@ -79,7 +79,7 @@ const autonomous = <P extends { policy: Record<string, unknown>; modules: Record
 })
 
 const KERNEL_PACKAGE = "@holdco/kernel"
-const ENGINE_PACKAGE = { claude: "@holdco/engine-claude", codex: "@holdco/engine-codex" } as const
+const ENGINE_PACKAGE = { claude: "@holdco/engine-claude", codex: "@holdco/engine-codex", agy: "@holdco/engine-agy" } as const
 
 const copyTemplate = (from: string, to: string) =>
   cpSync(from, to, {

@@ -8,6 +8,7 @@
  */
 import type { CompanyConfig, EngineId } from "../config/company.ts"
 import type { Store } from "../store/store.ts"
+import type { Notifier } from "./notify.ts"
 
 export interface QuotaWindow {
   /** `5h`, `7d`, or an engine-specific id (`7d_opus`, `7d_sonnet`). */
@@ -33,6 +34,7 @@ export interface Quota {
 }
 
 export const HOUR = 3_600_000
+export const QUOTA_POLL_MS = 5 * 60_000
 export const WINDOW_LENGTH: Record<string, number> = { "5h": 5 * HOUR, "7d": 7 * 24 * HOUR, "7d_opus": 7 * 24 * HOUR, "7d_sonnet": 7 * 24 * HOUR }
 
 export const QUOTA_DEFAULTS = { pause_at: 90, pace: true, pace_margin: 15 } as const
@@ -48,6 +50,42 @@ export const readQuota = (store: Store, engine: EngineId): Quota | undefined => 
 }
 
 export const writeQuota = (store: Store, q: Quota) => store.setMeta(key(q.engine), JSON.stringify(q))
+
+const fresh = (q: Quota, now: number) => now - q.fetched_at <= 6 * HOUR
+const current = (q: Quota, now: number) => q.windows.filter((w) => w.resets_at === null || w.resets_at > now)
+
+interface Warning {
+  reset: number | null
+  /** Present only while some destinations have yet to accept the warning. */
+  accepted?: string[]
+}
+
+/** One marker per engine and plan window. Providers can move the same reset
+ * across a clock boundary by a few milliseconds between polls. Only the
+ * warning tolerates this drift. Admission always uses the exact latest time. */
+export const sendQuotaWarnings = async (store: Store, q: Quota, policy: QuotaPolicy, now: number,
+  send: (w: QuotaWindow, accepted?: string[]) => ReturnType<Notifier["send"]>) => {
+  if (!fresh(q, now)) return
+  for (const w of current(q, now)) {
+    const key = `quota_alert:${q.engine}:${w.id}`
+    const raw = store.getMeta(key)
+    const prior: Warning | undefined = raw ? JSON.parse(raw) : undefined
+    if (w.used_pct < policy.pause_at) {
+      // Without a reset time, a fresh reading below threshold ends the alert.
+      if (prior?.reset === null) store.setMeta(key, "")
+      continue
+    }
+    const same = prior && (prior.reset === null || (w.resets_at === null
+      ? now < prior.reset : Math.abs(w.resets_at - prior.reset) < QUOTA_POLL_MS))
+    if (same && !prior.accepted) {
+      if (prior.reset === null && w.resets_at !== null) store.setMeta(key, JSON.stringify({ reset: w.resets_at }))
+      continue
+    }
+    const failure = await send(w, same ? prior.accepted : undefined)
+    const reset = same ? prior.reset ?? w.resets_at : w.resets_at
+    store.setMeta(key, JSON.stringify({ reset, ...failure }))
+  }
+}
 
 /** A session's rate_limit event updates one window of the engine's quota (the endpoint poll replaces the whole thing). */
 export const mergeSessionWindow = (store: Store, engine: EngineId, w: QuotaWindow, now: number, rejected: boolean) => {
@@ -81,8 +119,8 @@ export type QuotaVerdict =
  * unknown (the login may have changed hands); a `rejected` event from a session pauses until the earliest reset.
  */
 export const quotaVerdict = (q: Quota | undefined, policy: QuotaPolicy, now: number): QuotaVerdict => {
-  if (!q || now - q.fetched_at > 6 * HOUR) return { kind: "ok" }
-  const windows = q.windows.filter((w) => w.resets_at === null || w.resets_at > now) // a window past its reset is empty again
+  if (!q || !fresh(q, now)) return { kind: "ok" }
+  const windows = current(q, now)
   if (q.rejected && q.source === "session") {
     const next = windows.map((w) => w.resets_at).filter((x): x is number => x !== null).sort((a, b) => a - b)[0] ?? null
     if (next === null || next > now) return { kind: "pause", reason: `${q.engine} refused the last request (rate limited)${next ? `; resets in ${fmtReset(next, now)}` : ""}`, until: next }

@@ -28,7 +28,7 @@ const st = {
   stall: style({ color: "bad" }),
 }
 
-const TicketLink = ({ id, live }: { id: string; live?: boolean }) => { const open = useOpenTicket(); return /^(CEO|COO|IMPROVEMENT)-/.test(id) ? <Code>{id}</Code> : <a href="#" {...ui.link()} onClick={(e) => { e.preventDefault(); if (live) sessionStorage.setItem("holdco.tab", "live"); open(id) }}><Code>{id}</Code></a> }
+const TicketLink = ({ id, live }: { id: string; live?: boolean }) => { const open = useOpenTicket(); return /^(CEO|COO|IMPROVEMENT|SWARM)-/.test(id) ? <Code>{id}</Code> : <a href="#" {...ui.link()} onClick={(e) => { e.preventDefault(); if (live) sessionStorage.setItem("holdco.tab", "live"); open(id) }}><Code>{id}</Code></a> }
 
 export const Home = () => {
   const q = useSnapshot()

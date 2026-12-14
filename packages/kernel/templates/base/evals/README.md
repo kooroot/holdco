@@ -67,13 +67,15 @@ An action type in `governance/policy.md` moves to a less restrictive tier only w
 | Labeled samples of that action type (Operator blind grades) | ≥ `company.yaml:policy.graduation.samples` (30) |
 | Evaluator–Operator agreement on approve/reject | ≥ `company.yaml:policy.graduation.agreement` (0.95) |
 | Agreement on the most recent 10 samples | 10/10 |
-| No Operator rollback of that type in the window | 0 |
-| No missed canary of that type in the window | 0 |
+| Operator rollbacks of this action in the past 90 days | 0 |
+| Missed COO canaries for this action in the past 90 days | 0 |
 | The action has a registered evaluator | required |
 
-Graduation is proposed by the kernel, never by an agent, and applied by the Operator with `holdco promote <action>`, which lowers the `tier` in `company.yaml:actions`. Actions marked `graduation: never` stay where they are regardless of record; `graduation: auto` means the kernel proposes when the table holds.
+The kernel proposes graduation when `modules.auto_graduation` is enabled and the action is eligible. The Operator can apply one step with `holdco promote <action>` or approve a current proposal. Both routes recheck all conditions, including the ten most recent grades, active demotions and L3–L5. A refused approval leaves the proposal open. An action marked `graduation: never` stays at its configured tier.
 
-How labels accumulate: while an action type is at T2 or T3, every Operator approve/reject in the inbox is also stored as a label, alongside the weekly `holdco audit` grades. Approvals are not only gates; they are training data for the evaluator that will eventually replace them.
+Only a blind `holdco audit` grade supplies a calibration label, once per ticket. Inbox decisions authorize operations separately. The kernel keeps the ticket and its exact verdict with the grade for future replay.
+
+Each change of authority starts a new evidence window. After a demotion, the first successful re-graduation lifts the override and restores the configured tier. A further promotion needs a fresh qualifying sample. Rollbacks and missed canaries retain their separate 90-day window.
 
 ### 4. Demotion
 
@@ -90,7 +92,7 @@ When agreement slips, the Operator chooses one of:
 
 ### 6. Replay suite
 
-The replay suite is frozen historical tickets with their briefs, inputs, and Operator-approved outcomes, kept in the kernel database; `evals/replay/` holds exported copies. The release job runs candidate Improvement merges against it (`replay-gain` gate). The suite is refreshed only by the Operator, from tickets that have been labeled. Improvement can see the suite's results, not edit its contents. While the suite is empty, replay gates are skipped and noted.
+A candidate that changes the judge or rubrics re-evaluates graded commits of closed tickets. The sample is fixed before replay starts. The judge sees the original task, the pinned commit and the candidate rubric. Live ticket tools, later decisions and Operator notes are withheld. Improvement pays for each replay. After interruption or restart, only unfinished cases are dispatched. The kernel compares the recorded and candidate judgments against the same Operator grades.
 
 ### 7. Canaries
 
@@ -122,9 +124,11 @@ The replay suite is frozen historical tickets with their briefs, inputs, and Ope
 
 `governance/policy.md`의 행동 유형은 위 표의 조건을 모두 충족할 때만 덜 엄격한 등급으로 이동합니다. 운영자 블라인드 채점 샘플 30개 이상, 승인/반려 일치율 0.95 이상, 최근 10개는 10/10 일치, 기간 내 롤백 0회, 카나리 놓침 0회, 등록된 평가기 존재.
 
-승격은 에이전트가 아니라 커널이 제안하고, 운영자가 `holdco promote <action>`으로 적용해 `company.yaml:actions`의 `tier`를 낮춥니다. `graduation: never`인 행동은 기록과 무관하게 그 자리에 머물고, `auto`는 표가 충족되면 커널이 제안합니다.
+`modules.auto_graduation`을 켜면 커널이 조건을 충족한 행동의 승격을 제안합니다. 운영자는 `holdco promote <action>` 또는 현재 제안 승인으로 한 단계씩 적용합니다. 두 경로 모두 최근 10건 일치, 활성 강등, L3~L5를 포함한 조건을 다시 확인합니다. 조건이 맞지 않으면 제안은 열린 상태로 남습니다. `graduation: never`인 행동은 승격할 수 없습니다.
 
-라벨이 쌓이는 방식: 행동 유형이 T2나 T3에 있는 동안, 인박스에서 운영자가 한 모든 승인/거절이 주간 `holdco audit` 채점과 함께 라벨로 저장됩니다. **결재는 단순한 관문이 아니라, 언젠가 그 결재를 대체할 평가기의 학습 데이터입니다.**
+평가기 일치율에는 `holdco audit` 블라인드 채점만 티켓당 한 번 반영합니다. 인박스 결재는 해당 행동의 실행 여부를 결정합니다. 커널은 나중에 같은 작업을 재평가할 수 있게 채점 당시 티켓과 판정을 함께 보존합니다.
+
+권한이 바뀌면 그 이후의 채점부터 승격 근거로 삼습니다. 강등 후 처음 재승격에 성공하면 강등을 해제하고 설정에 지정된 등급을 복구합니다. 추가 승격에는 새 채점 표본이 필요합니다. 롤백과 카나리 오승인은 별도로 최근 90일을 확인합니다.
 
 ### 4. 강등
 
@@ -141,7 +145,7 @@ The replay suite is frozen historical tickets with their briefs, inputs, and Ope
 
 ### 6. 리플레이 세트
 
-리플레이 세트는 지시서, 입력, 운영자가 승인한 결과와 함께 고정된 과거 티켓이며 커널 데이터베이스에 있고 `evals/replay/`에는 내보낸 사본만 둡니다. 릴리스 잡이 개선 머지 후보를 여기에 대고 실행합니다(`replay-gain` 게이트). 세트는 라벨이 붙은 티켓으로 운영자만 갱신합니다. 개선팀은 결과를 볼 수 있지만 내용을 수정할 수 없습니다. 세트가 비어 있는 동안 리플레이 게이트는 건너뛰고 기록합니다.
+심판 또는 평가 기준을 바꾸는 릴리스 후보는 종료된 티켓에서 채점 당시의 커밋을 다시 평가합니다. 시작 전에 표본을 고정합니다. 심판은 원래 과제와 고정된 커밋, 후보의 평가 기준을 받습니다. 현재 티켓 조회, 이후의 결정과 운영자 메모는 차단합니다. 비용은 개선팀에 청구합니다. 중단하거나 재시작해도 끝내지 못한 건만 다시 배정합니다. 커널은 같은 운영자 채점을 기준으로 기존 판정과 후보 판정을 비교합니다.
 
 ### 7. 카나리
 

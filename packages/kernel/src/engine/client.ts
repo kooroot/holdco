@@ -22,7 +22,22 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { EngineId } from "../config/company.ts"
 
-export const CLIENT_PACKAGE: Readonly<Record<EngineId, string>> = { claude: "@anthropic-ai/claude-agent-sdk", codex: "@openai/codex-sdk" }
+export const CLIENT_PACKAGE: Readonly<Record<EngineId, string>> = { claude: "@anthropic-ai/claude-agent-sdk", codex: "@openai/codex-sdk", agy: "agy" }
+
+/** Engines whose client is a standalone host CLI (not an npm SDK package). */
+const isHostCliEngine = (engine: EngineId): boolean => engine === "agy"
+
+const hostCliVersion = (cmd: string): string | undefined => {
+  const candidates = [cmd, `${process.env["HOME"] ?? ""}/.local/bin/${cmd}`, `/opt/homebrew/bin/${cmd}`, `/usr/local/bin/${cmd}`]
+  for (const bin of candidates) {
+    const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5_000 })
+    if (r.status === 0) {
+      const m = /\b(\d+\.\d+\.\d+(?:-[\w.]+)?)\b/.exec(`${r.stdout ?? ""}${r.stderr ?? ""}`)
+      if (m) return m[1]
+    }
+  }
+  return undefined
+}
 
 /** The version in the nearest package.json above `file` that carries `name`. */
 export const packageVersion = (file: string, name: string): string | undefined => {
@@ -105,11 +120,12 @@ export const clientState = (company: string, engine: EngineId): ClientState => {
   let adapter: string | undefined
   try {
     adapter = Bun.resolveSync(`@holdco/engine-${engine}`, company)
-    shipped = packageVersion(Bun.resolveSync(pkg, dirname(adapter)), pkg)
+    shipped = isHostCliEngine(engine) ? hostCliVersion(pkg) : packageVersion(Bun.resolveSync(pkg, dirname(adapter)), pkg)
   } catch {
     // adapter (or its client) not installed
   }
   if (adapter === undefined) return { engine, package: pkg, version: undefined, from: "missing", shipped }
+  if (isHostCliEngine(engine)) return { engine, package: pkg, version: shipped, from: "adapter", shipped }
   const mine = companyInstall(pkg, company)
   if (mine?.version !== undefined && verifiedVersion(company, pkg) === mine.version) return { engine, package: pkg, version: mine.version, from: "company", shipped }
   return { engine, package: pkg, version: shipped, from: "adapter", shipped, ...(mine?.version !== undefined ? { unverified: mine.version } : {}) }
@@ -152,6 +168,7 @@ export const checkLatest = async (company: string, engines: ReadonlyArray<Engine
   const latest: Partial<Record<EngineId, string>> = {}
   const errors: Partial<Record<EngineId, string>> = {}
   await Promise.all(engines.map(async (id) => {
+    if (isHostCliEngine(id)) return
     try {
       latest[id] = await lookup(CLIENT_PACKAGE[id])
     } catch (e) {
@@ -213,6 +230,7 @@ export interface ClientChange { readonly engine: EngineId; readonly from: string
  * was there and throws with the failing lines.
  */
 export const updateClient = async (company: string, engine: EngineId, version: string | undefined, deps: ClientDeps = liveClientDeps): Promise<ClientChange> => {
+  if (isHostCliEngine(engine)) throw new ClientError(`${engine} is managed by the host CLI itself; run \`${CLIENT_PACKAGE[engine]} update\``)
   const before = clientState(company, engine)
   if (before.from === "missing") throw new ClientError(`engine '${engine}' is not installed in this company (holdco models preset installs it)`)
   const target = version ?? (await deps.lookup(before.package))
@@ -238,6 +256,7 @@ export const updateClient = async (company: string, engine: EngineId, version: s
 
 /** Remove the company's own client: sessions go back to the one the adapter ships with. */
 export const revertClient = (company: string, engine: EngineId, deps: ClientDeps = liveClientDeps): ClientChange => {
+  if (isHostCliEngine(engine)) throw new ClientError(`${engine} is managed by the host CLI itself; no company-local install to revert`)
   const before = clientState(company, engine)
   if (before.from !== "company" && before.unverified === undefined) return { engine, from: before.version, to: before.version, note: `already on the client the adapter ships with (${before.version ?? "?"})` }
   const removed = deps.install(company, before.package, undefined)

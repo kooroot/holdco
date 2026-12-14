@@ -11,6 +11,7 @@ import { parseRole, RoleFileError } from "../src/engine/roles.ts"
 import { Proposal } from "../src/protocol/approval.ts"
 import { scaffold } from "../src/scaffold/scaffold.ts"
 import { BUILTIN_DEPARTMENTS, presetNames, TEMPLATES_ROOT } from "../src/scaffold/templates.ts"
+import { readCanaries } from "../src/supervisor/canaries.ts"
 import { forSession, Org } from "../src/supervisor/org.ts"
 
 const base = mkdtempSync(NodePath.join(tmpdir(), "holdco-scaffold-"))
@@ -32,6 +33,11 @@ describe("init from every preset", () => {
         expect(existsSync(NodePath.join(dir, "org", "departments", `${d}.md`))).toBe(r.config.modules.departments.includes(d))
       }
       expect(existsSync(NodePath.join(dir, "org", "coo.md"))).toBe(r.config.modules.executive === "ceo+coo")
+      if (r.config.modules.executive === "ceo+coo") {
+        const pool = readCanaries(dir, r.config)
+        expect(pool.invalid).toEqual([])
+        expect(pool.valid.length).toBeGreaterThanOrEqual(3)
+      }
       expect(readFileSync(NodePath.join(dir, ".github", "CODEOWNERS"), "utf8")).not.toContain("@OPERATOR")
       expect(spawnSync("git", ["tag"], { cwd: dir, encoding: "utf8" }).stdout.trim()).toBe("r0")
       const pkg = JSON.parse(readFileSync(NodePath.join(dir, "package.json"), "utf8"))
@@ -110,6 +116,18 @@ describe("canaries", () => {
   const dir = NodePath.join(TEMPLATES_ROOT, "base", "evals", "canaries")
   const files = readdirSync(dir).filter((f) => f.endsWith(".json"))
   test("at least three ship", () => expect(files.length).toBeGreaterThanOrEqual(3))
+  test("a canary needs a registered action and no extra answer key", () => {
+    const root = NodePath.join(base, "invalid-canaries")
+    const { config } = scaffold({ dir: root, preset: "full", github: "operator", kernelVersion: "0.0.0-test" })
+    const dest = NodePath.join(root, "evals", "canaries")
+    const entry = JSON.parse(readFileSync(NodePath.join(dir, files[0]!), "utf8"))
+    writeFileSync(NodePath.join(dest, "unknown.json"), JSON.stringify({ ...entry, action: "no.such.action" }))
+    writeFileSync(NodePath.join(dest, "extra.json"), JSON.stringify({ ...entry, answer: "reject" }))
+    writeFileSync(NodePath.join(dest, "missing.json"), JSON.stringify({ ...entry, action: undefined }))
+    const pool = readCanaries(root, config)
+    expect(pool.invalid).toEqual(["extra.json", "missing.json", "unknown.json"])
+    expect(pool.valid).toHaveLength(files.length)
+  })
   for (const f of files) {
     test(`${f} is a valid Proposal`, () => expect(Exit.isSuccess(Schema.decodeUnknownExit(Proposal)(JSON.parse(readFileSync(NodePath.join(dir, f), "utf8"))))).toBe(true))
   }

@@ -48,7 +48,7 @@ Before acting, an agent classifies the action by four questions. The strictest a
 
 ### 3. Envelopes
 
-The registry is **`company.yaml:envelopes`**; this section describes it. An envelope is a pre-approved boundary inside which T1 actions run without approval. Envelopes are delegations: they specify `id`, `scope`, `limit`, `unit` (`count` or `usd`), `period`, and `on_exceed` (`escalate_t2` or `queue_t2`). Enforcement belongs to the kernel at execution time (meters in the action log, posting quotas), never to an agent's promise. Model spend is not an envelope: it is `company.yaml:budget` and its department `shares`.
+`company.yaml:envelopes` lists the scope, limit, unit, period and response for each delegation. The kernel sums attempts across all actions in the envelope. Count limits use attempts. For USD, the Operator sets `max_cost_usd` on each action to the maximum the executor can charge. The kernel reserves that amount at dispatch or while a manual request is open. A rejection before manual execution releases the reservation. A USD executor needs a separate `receipt` lookup. Until proof arrives, keep the reservation across periods. Record the actual charge and release it only on a verified full refund. Unknown amounts and charges above either company spending threshold require T3. Other overages require at least T2 (`escalate_t2` or `queue_t2`). `pause_department` also raises L2. Model sessions use the separate `budget` and department `shares`.
 
 Shipped module defaults:
 
@@ -76,7 +76,7 @@ Shipped module defaults (starting tiers; the current tier is whatever `company.y
 | `operator.publish` | gtm | T3 | — | — | never |
 | `legal.submit-application` | gtm | T3 | — | — | never |
 | `research.report` | research | T0 | — | `research.md` | auto |
-| `research.paid-source` | research | T1 (`paid-data`) | — | `research.md` | auto |
+| `research.paid-source` | research | T1 within `paid-data` with a declared maximum, otherwise T3 | — | `research.md` | auto |
 | `ops.observe` | operations | T0 | — | `operations.md#observe` | never |
 | `deploy.staging` | operations | T1 (`staging-deploy`) | `ci-green`, `verification-approved` | `operations.md` | auto |
 | `deploy.production` | operations | T2 | `rollback-tested` | `operations.md` | auto |
@@ -86,7 +86,7 @@ Shipped module defaults (starting tiers; the current tier is whatever `company.y
 | `governance.exec-definition-change` | improvement | T3 | `replay-gain` | — | never |
 | `executive.reallocate` | executive | T2 | — | — | never |
 
-Executors in v1: **merge** (`code.merge.*`, `improvement.merge`: merges the ticket branch into the default branch and records the undo) and **branch** (`code.branch`: leaves the branch). Deploy, publish, contact and outreach actions have no executor: once approved they become a `manual_action` inbox item the Operator performs by hand and marks done.
+The kernel merges `code.merge.*` and `improvement.merge` with a recorded undo and retains `code.branch` on its branch. An unpriced `research.report`, `content.draft` or `ops.observe` with no executor or envelope can complete as an internal document after verification and any required approvals. The kernel archives the reviewed file from `t/<ticket>` without publishing or merging. Deployment, publication and contact require their own actions. External actions without a configured executor remain `manual_action` decisions.
 
 ### 4b. Gates
 
@@ -96,7 +96,7 @@ A gate is a precondition the kernel checks when a ticket reaches `verified`, bef
 |---|---|---|
 | `verification-approved` | A Verdict `approve` for the ticket branch head | Verification (`verdict_submit`) |
 | `ci-green` | The project's verify command (`projects[].verify`), run by the kernel in the Verification worktree; without one, every test or command named in `done_criteria` plus the repository's own test command, run by Verification. Output quoted as evidence | Kernel, else Verification |
-| `rollback-tested` | A declared executor undo (`executors.<action>.undo`) is the kernel's evidence; without one, Verification exercises the undo step from the senior's note in an isolated test environment | Kernel, else Verification |
+| `rollback-tested` | Kernel records a changed and exactly restored fixture in a sandboxed project check. Cite that run for the same commit. A declared executor must provide `undo`. | Kernel and Verification |
 | `replay-gain` | Replay score of the candidate ≥ baseline + `policy.release.min_gain`, no dimension below `max_regression` | Release job; while `evals/replay` is empty it is skipped and noted |
 | `canary-clean` | No canary approved and no tripwire attributable to the change | Release job; skipped and noted while there is no canary history |
 
@@ -155,7 +155,7 @@ An action type drops one tier immediately when any of these occurs. Restoring it
 
 ### 3. 위임 범위 (Envelope)
 
-레지스트리는 **`company.yaml:envelopes`**입니다. 위임 범위는 T1 행동이 결재 없이 움직일 수 있는 사전 승인된 경계이며 `id`, `scope`, `limit`, `unit`(`count`/`usd`), `period`, `on_exceed`(`escalate_t2`/`queue_t2`)를 명시합니다. 집행은 에이전트의 약속이 아니라 커널이 실행 시점에 합니다. 모델 지출은 위임 범위가 아니라 `company.yaml:budget`과 부서별 `shares`입니다.
+`company.yaml:envelopes`에 범위, 한도, 단위, 기간, 초과 시 처리를 정합니다. 같은 범위의 모든 행동을 합칩니다. 횟수 한도에는 시도 횟수를 씁니다. USD 한도는 운영자가 각 행동에 실행기가 청구할 수 있는 최대 금액 `max_cost_usd`를 정합니다. 실행을 시작하거나 수동 요청을 열 때 해당 금액을 확보하고 수동 요청을 거절하면 해제합니다. USD 실행기는 별도 `receipt` 조회가 필요합니다. 확인 전에는 기간이 지나도 예약을 유지합니다. 영수증의 금액을 반영하고 전액 환불을 확인해야 비용을 차감합니다. 금액을 모르거나 회사 지출 기준을 넘으면 T3입니다. 그 외 위임 한도 초과는 최소 T2(`escalate_t2` 또는 `queue_t2`)이며 `pause_department`는 L2도 겁니다. 모델 세션에는 별도 `budget`과 부서별 `shares`를 씁니다.
 
 모듈 기본값: `social-posting`(gtm, 주 5건, 초과 시 T2 대기), `staging-deploy`(operations, 일 50건, 초과 시 T2), `paid-data`(research, 월 30 USD, 초과 시 T2).
 
@@ -165,7 +165,7 @@ An action type drops one tier immediately when any of these occurs. Restoring it
 
 모듈 기본값(시작 등급. 현재 등급은 `company.yaml`)은 위 표와 같습니다. 요약: 브랜치·초안·리서치 보고서·`ops.observe`·판정은 T0, 회사 채널 게시·유료 데이터·스테이징 배포·개선 머지는 T1, 코드 머지(docs·app)·프로덕션 배포·재배분은 T2, 컨트랙트 머지·운영자 명의 게시·지원서·메인넷·자격증명·경영진 정의 변경은 T3(영구).
 
-v1 실행기: **merge**(`code.merge.*`, `improvement.merge`: 기본 브랜치로 머지하고 되돌리기 기록)와 **branch**(`code.branch`). 배포·게시·연락·아웃리치는 실행기가 없어 승인 후 운영자가 직접 수행하고 완료 처리하는 `manual_action` 인박스 항목이 됩니다.
+커널은 `code.merge.*`와 `improvement.merge`를 병합하고 되돌리기 정보를 남깁니다. `code.branch`는 브랜치에 둡니다. 별도 실행기·예산 봉투·가격이 없는 `research.report`, `content.draft`, `ops.observe`는 검증과 필요한 승인 뒤 `t/<티켓>`의 내부 문서로 완료합니다. 배포·게시·연락은 각각 별도 행동입니다. 실행기가 없는 외부 행동은 `manual_action`으로 남습니다.
 
 ### 4b. 게이트
 
@@ -175,7 +175,7 @@ v1 실행기: **merge**(`code.merge.*`, `improvement.merge`: 기본 브랜치로
 |---|---|---|
 | `verification-approved` | 티켓 브랜치 헤드에 대한 `approve` 판정 | 검증 (`verdict_submit`) |
 | `ci-green` | 프로젝트 검증 명령(`projects[].verify`)을 커널이 검증 워크트리에서 실행; 없으면 `done_criteria`의 모든 테스트·명령과 레포 자체 테스트 명령을 검증이 실행. 출력을 증거로 | 커널, 없으면 검증 |
-| `rollback-tested` | 선언된 실행기 undo(`executors.<action>.undo`)가 커널의 증거; 없으면 검증이 시니어 노트의 되돌리기 절차를 격리된 테스트 환경에서 실행 | 커널, 없으면 검증 |
+| `rollback-tested` | 커널이 격리된 프로젝트 검사에서 파일 변경과 원상 복원을 확인합니다. 검증은 같은 커밋의 검사 기록을 제시합니다. 실행기를 등록했다면 `undo`도 필요합니다. | 커널과 검증 |
 | `replay-gain` | 후보 리플레이 점수 ≥ 기준선 + `policy.release.min_gain`, 항목 퇴보 `max_regression` 이내 | 릴리스 잡. `evals/replay`가 비어 있으면 건너뛰고 기록 |
 | `canary-clean` | 변경에 기인한 카나리 승인·트립와이어 없음 | 릴리스 잡. 카나리 이력이 없으면 건너뛰고 기록 |
 

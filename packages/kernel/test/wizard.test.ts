@@ -6,6 +6,7 @@ import * as NodePath from "node:path"
 import { KERNEL_VERSION } from "../src/index.ts"
 import { scaffold } from "../src/scaffold/scaffold.ts"
 import { setFirstObjective, setVoice } from "../src/cli/wizard.ts"
+import { objectives } from "../src/supervisor/portfolio.ts"
 
 const base = mkdtempSync(NodePath.join(tmpdir(), "holdco-wizard-"))
 afterAll(() => rmSync(base, { recursive: true, force: true }))
@@ -19,6 +20,14 @@ describe("wizard edits", () => {
     expect(text).toContain("| 1 | Ship v1 | a user completes checkout | first objective |")
     expect(text).not.toMatch(/\| 1 \| \(example\)/)
     expect(text).not.toContain("replace the example row")
+  })
+  test("an objective without a target produces an empty target cell", () => {
+    const dir = NodePath.join(base, "unmeasured")
+    scaffold({ dir, preset: "full", github: "tester", kernelVersion: "0.0.0-test", git: false })
+    setFirstObjective(dir, "Find the first users")
+    const text = readFileSync(NodePath.join(dir, "governance", "strategy.md"), "utf8")
+    expect(text).toContain("| 1 | Find the first users |  | first objective |")
+    expect(objectives(text)).toEqual({ ready: [], unmeasured: ["Find the first users"] })
   })
   test("voice fills tone and languages and leaves no placeholder behind", () => {
     setVoice(dir, { tone: "plain", languages: "en" })

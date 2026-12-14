@@ -189,6 +189,7 @@ export interface Engine {
 }
 
 export interface AskRequest {
+  readonly maxBudgetUsd: number
   readonly system: string
   readonly prompt: string
   /** JSON Schema of the answer (an object; every property required, so both engines accept it). */
@@ -201,11 +202,15 @@ export interface AskRequest {
   readonly timeoutMs: number
 }
 export interface AskResult {
+  /** A completed call can be billable even if the answer is unusable. */
+  readonly error?: string
   readonly output: unknown
   readonly costUsd: number
 }
 
 export interface TranslateRequest {
+  readonly timeoutMs: number
+  readonly maxBudgetUsd: number
   readonly texts: ReadonlyArray<string>
   /** Target language, BCP-47-ish (`ko`, `en`). */
   readonly to: string
@@ -216,6 +221,8 @@ export interface TranslateRequest {
   readonly cwd: string
 }
 export interface TranslateResult {
+  /** A completed call can be billable even if the answer is unusable. */
+  readonly error?: string
   readonly texts: ReadonlyArray<string>
   readonly costUsd: number
 }

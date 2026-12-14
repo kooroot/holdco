@@ -24,10 +24,9 @@ export const worthTranslating = (text: string | null | undefined): text is strin
 
 const DAY = 86_400_000
 const BATCH = 40
-export const TRANSLATION_DAILY_USD = 1
 
 /** The texts on display now that have no translation yet, newest tickets first. */
-export const pendingTexts = (store: Store, now: number, lang: string): Array<string> => {
+export const pendingTexts = (store: Store, now: number, lang: string, extra: readonly (string | null)[] = []): Array<string> => {
   const seen = new Set<string>()
   const out: Array<string> = []
   const add = (text: string | null | undefined) => {
@@ -48,6 +47,7 @@ export const pendingTexts = (store: Store, now: number, lang: string): Array<str
     for (const e of store.events(t.id).slice(-6)) if (e.actor !== "kernel" || /verify failed|cannot-score/.test(e.note ?? "")) add(e.note)
     if (out.length >= BATCH) break
   }
+  for (const caption of extra) add(caption)
   return out
 }
 
@@ -60,6 +60,12 @@ export const translatorFor = (config: CompanyConfig, engines: ReadonlyMap<Engine
     const prices = config.engines.codex.prices
     const model = Object.entries(prices).sort((a, b) => a[1].input_per_mtok + a[1].output_per_mtok - (b[1].input_per_mtok + b[1].output_per_mtok))[0]
     if (model) return { engine: codex, model: model[0], price: model[1] }
+  }
+  const agy = engines.get("agy")
+  if (config.engines.agy && agy?.translate) {
+    const model = config.roles.junior_reader?.engine === "agy" ? config.roles.junior_reader.model : "gemini-4-carbon-low"
+    const price = config.engines.agy.prices?.[model]
+    return { engine: agy, model, ...(price ? { price } : {}) }
   }
   return undefined
 }

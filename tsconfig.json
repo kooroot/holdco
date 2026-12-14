@@ -10,6 +10,8 @@
       "bun"
     ],
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "noImplicitOverride": true,
@@ -20,9 +22,10 @@
   },
   "include": [
     "packages/*/src/**/*.ts",
-    "packages/*/test/**/*.ts"
+    "packages/*/test/**/*.ts",
+    "packages/dashboard/scripts/seed.ts"
   ],
   "exclude": [
-    "packages/dashboard"
+    "packages/dashboard/src"
   ]
 }

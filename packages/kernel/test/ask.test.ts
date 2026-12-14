@@ -24,7 +24,7 @@ let config: CompanyConfig
 let now = Date.UTC(2026, 10, 13, 7)
 const engine = new FakeEngine()
 const engines = new Map([["claude" as const, engine]])
-const deps = () => ({ root: dir, config: () => config, store, now: () => now, engines, env: () => ({}) })
+const deps = () => ({ root: dir, config: () => config, store, now: () => now, engines, allowance: () => 5, env: () => ({}) })
 const assistant = { ask: (text: string, channel: string) => startAsk(deps(), text, channel) }
 const ctx = (): DashboardContext => ({ root: dir, config: () => config, store, now: () => now, saveConfig: (c) => { config = c }, assistant })
 const git = (cwd: string, ...args: Array<string>) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" })

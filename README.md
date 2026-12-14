@@ -81,11 +81,17 @@ The wizard asks for the directory, your GitHub handle, the projects it works on 
 
 ```bash
 cd ../my-co
-bunx holdco smoke --cap 1        # one real ticket end to end, ≤ $1 per session
+bunx holdco smoke --cap 1        # one diagnostic branch, requesting $1 per session
 bunx holdco service install      # 24/7 in the background (launchd / systemd --user); prints the dashboard link
 ```
 
-From there the company runs itself: the CEO opens tickets from `governance/strategy.md`, seniors work in worktrees, Verification judges on the other engine, T2/T3 actions go through the COO's second key, and the Operator gets a **dashboard** (ten views, a live feed of what each session is doing, blind weekly audit, Korean or English) and a **Telegram bot** (every decision with Approve / Reject buttons, `/status`, `/new`, `/note`, `/pause`, `/halt`). Ten minutes a week: `docs/operator-guide.md`.
+From there the company runs itself: the CEO opens tickets from `governance/strategy.md`, seniors work in worktrees, Verification judges on the other engine, T2/T3 actions go through the COO's second key, and the Operator gets a **dashboard** (ten views, a live feed of what each session is doing, blind weekly audit, Korean or English) and a **Telegram bot** (Approve / Reject buttons where supported, `/status`, `/new`, `/note`, `/pause`, `/halt`). Ten minutes a week: `docs/operator-guide.md`.
+
+### Independent experiments
+
+The supervisor can investigate a recurring production failure or an unserved milestone from a committed objective. Two read-only analysts propose different changes. A separate reviewer may select one or decline both. If a goal lacks a measurable target, the swarm can investigate how to measure it. The selected ticket goes through the normal verification and approval path. The Quality view tracks the evidence, cost, stop rule and later measurements.
+
+`holdco swarm` shows recent decisions, possible subjects and active holds. Use `holdco swarm 1 --json` for a specific investigation and `holdco documents` to find verified internal reports. See [how experiments work](docs/operator-guide.md#6-how-it-improves-itself) and the [simulation and limits](docs/reviews/2026-12-13-swarms.md).
 
 ### Product feedback
 
@@ -93,7 +99,10 @@ Feed real product incidents into `holdco observe <file.json>`, reuse scoped Oper
 judgments with `holdco decision add|list|revoke`, and declare executor `postcheck`
 commands to verify the observed result before closing work. See
 [Product feedback and decision memory](docs/design/09-product-feedback.md) for setup,
-recovery behavior and the migration of `rollback-tested` to evidence-based checks.
+recovery behavior and the isolated `rollback-tested` check.
+
+Before enabling payments or deployments, verify [provider receipts and the recovery rehearsal](docs/design/08-execution-and-release.md#payment-receipts-d108).
+Use `holdco config status` after an interrupted settings save. Use **Quality → Operator workload** or `holdco pilot baseline` to compare completed work, manual requests and model costs over two weeks. See [the supervised pilot](docs/operator-guide.md#two-week-pilot-m5) for the prospective audit.
 
 ### Repository
 
@@ -108,7 +117,7 @@ packages/
   create-holdco/   create-holdco: entry point (same wizard as `holdco init`)
 examples/          company.<preset>.yaml, generated from the presets
 docs/design/       components, config, supervisor, packaging, security, roadmap, engines, execution & release,
-                   and the decision log (D1–D61)
+                   and the decision log (D1–D118)
 docs/engines/      claude-code.md, codex.md
 ```
 
@@ -116,7 +125,7 @@ A company created by the wizard holds the constitution, governance, evals and `c
 
 ### Status
 
-Running for real: a company created by the wizard on a Mac, Claude (Pro/Max login) producing and Codex (ChatGPT login) judging, passes doctor, completes `smoke`, and the CEO opens work from the strategy; the Operator approves from Telegram and watches sessions live on the dashboard. 360+ tests cover the guard, config, scaffold, engine adapters, supervisor simulations, dashboard API, Telegram bridge and CLI. Not yet done: npm publishing (so `bunx create-holdco` works outside a checkout), a week of dogfooding, and routines. `docs/design/06-roadmap.md` has the rest.
+The local suites cover the compiled guard, configuration, scaffold, engine adapters, simulated supervisor, dashboard, Telegram and CLI. A smoke run exercises one diagnostic ticket. Read the [operations review](docs/reviews/2026-12-13-operations.md) for evidence, limits and the remaining real-world [M5 milestone](docs/design/06-roadmap.md).
 
 ---
 
@@ -153,11 +162,19 @@ bunx holdco init                                     # 마법사: 아홉 가지 
 
 ```bash
 cd ../my-co
-bunx holdco smoke --cap 1        # 실제 티켓 하나를 끝까지, 세션당 ≤ $1
+bunx holdco smoke --cap 1        # 진단 브랜치 한 개, 세션당 요청 예산 $1
 bunx holdco service install      # 24/7 백그라운드 (launchd / systemd --user); 대시보드 링크 출력
 ```
 
-이후 회사는 스스로 돌아갑니다. CEO가 `governance/strategy.md`에서 티켓을 열고, 시니어가 워크트리에서 일하고, 검증이 다른 엔진에서 판정하고, T2/T3 행동은 COO의 두 번째 열쇠를 거칩니다. 운영자에게는 **대시보드**(화면 열 개, 세션이 지금 뭘 하는지 보는 라이브 피드, 주간 블라인드 감사, 한국어·영어)와 **Telegram 봇**(모든 결정이 승인/거절 버튼과 함께, `/status`, `/new`, `/note`, `/pause`, `/halt`)이 있습니다. 매주 10분: `docs/operator-guide.md`.
+이후 회사는 스스로 돌아갑니다. CEO가 `governance/strategy.md`에서 티켓을 열고, 시니어가 워크트리에서 일하고, 검증이 다른 엔진에서 판정하고, T2/T3 행동은 COO의 두 번째 열쇠를 거칩니다. 운영자에게는 **대시보드**(화면 열 개, 세션이 지금 뭘 하는지 보는 라이브 피드, 주간 블라인드 감사, 한국어·영어)와 **Telegram 봇**(지원되는 항목에 승인·거절 버튼 제공, `/status`, `/new`, `/note`, `/pause`, `/halt`)이 있습니다. 매주 10분: `docs/operator-guide.md`.
+
+결제·배포를 열기 전에 [공급자 영수증과 복구 시험](docs/design/08-execution-and-release.md#결제와-환불-d108)을 확인하세요. 설정 저장이 중단됐다면 `holdco config status`로 상태를 봅니다. **품질 → 운영자 개입** 또는 `holdco pilot baseline`에서 두 주의 실제 완료, 직접 처리 요청과 모델 비용을 비교할 수 있습니다. 별도 감사 표본을 사용하는 절차는 [2주 실측](docs/operator-guide.md#2주-실측-m5)을 참고하세요.
+
+### 스웜과 자기개선
+
+같은 단계에서 실패가 반복되거나 전략 목표에 연결된 마일스톤에 진행할 일이 없으면 두 분석 담당자가 서로의 답을 보지 않고 해결책을 제안합니다. 측정 기준이 빠진 목표는 현재 수준을 확인하는 조사부터 시작합니다. 별도 검토자는 한 건을 고르거나 둘 다 기각할 수 있습니다. 선택된 티켓에도 기존 검증과 승인 규칙이 적용됩니다. 품질 화면에서 근거, 비용, 중단 기준과 후속 관측을 확인할 수 있습니다.
+
+`holdco swarm`으로 최근 판단과 검토 후보, 중지 상태를 보고 `holdco swarm 1 --json`으로 한 건을 살펴봅니다. 검증된 내부 문서는 `holdco documents`에서 찾습니다. [운영 가이드](docs/operator-guide.md#6-자기개선이-일어나는-방식)와 [모의 실험 및 한계](docs/reviews/2026-12-13-swarms.md)에 조건을 정리했습니다.
 
 ### 레포 구조
 
@@ -165,4 +182,4 @@ bunx holdco service install      # 24/7 백그라운드 (launchd / systemd --use
 
 ### 상태
 
-실제로 돌아갑니다: 맥에서 마법사로 만든 회사가 Claude(Pro/Max 로그인)로 생산하고 Codex(ChatGPT 로그인)로 판정하며, doctor 통과, `smoke` 완료, CEO가 전략에서 일을 열고, 운영자는 Telegram에서 승인하고 대시보드에서 세션을 실시간으로 봅니다. 360개 넘는 테스트가 가드·설정·스캐폴드·엔진 어댑터·슈퍼바이저 시뮬레이션·대시보드 API·Telegram 브리지·CLI를 덮습니다. 아직 안 된 것: npm 배포(체크아웃 밖에서 `bunx create-holdco`), 일주일 실사용, 루틴. 나머지는 `docs/design/06-roadmap.md`.
+컴파일한 가드, 설정, 스캐폴드, 엔진 어댑터, 감독 루프 모의 실행, 대시보드, Telegram과 CLI를 로컬에서 검증합니다. `smoke`는 진단 티켓 하나를 실행합니다. 검증 결과와 실운영 M5의 남은 조건은 [운영 점검](docs/reviews/2026-12-13-operations.md)에 정리했습니다.

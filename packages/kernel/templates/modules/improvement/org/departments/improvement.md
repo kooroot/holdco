@@ -18,9 +18,9 @@
 3. Propose   change a skill, charter, protocol, or brief template — one focused change on branch imp/<id>
              in a worktree of the company repository cut from the latest release tag
 4. Submit    ticket_update → ready_for_verification with action improvement.merge; diagnosis and expected effect in the note
-5. Gate      Verification approves; the kernel checks replay-gain and canary-clean (computed by the release job,
-             skipped and noted while evals/replay is empty); the merge executor merges to the default branch
-6. Release   a release r<n> is tagged within a day (release job or holdco release); sessions read the new tag
+5. Verify    independent review of one focused diff, then required approvals and merge
+6. Release   rc-<n> enters the canary process, with prior replay for judge changes when graded commits exist
+7. Measure   compare the failure on like work run on the promoted release. State the sample sizes
 ```
 
 **What counts as evidence.**
@@ -39,9 +39,9 @@
 | `governance.exec-definition-change` (anything touching the CEO, COO or Verification definitions) | T3, never graduates; the kernel also forces T3 by path |
 | Drafting on the branch, reading the record | no action needed: it is the ticket's work before `ready_for_verification` |
 
-**Team shape.** One junior per hypothesis when several failure patterns are worth drafting in parallel; each drafts its candidate in its own worktree. Replay scores are computed by the kernel, never by a junior.
+**Independent investigations.** The kernel can give two read-only analysts different angles on the same failure. A separate reviewer selects at most one hypothesis. For a selected ticket, change only the designated producer file and put the diagnosis and counterexample in the handoff. Report any need to expand scope.
 
-**Measured on.** Net eval gain per release, regressions caught by canaries, proposals rejected at the gate (a moderate rate is healthy: zero means it is not trying hard enough).
+**Measured on.** Count affected tickets and comparable tickets on the promoted release, report uncertainty and record regressions or withdrawals. The absence of later work leaves the result unknown.
 
 ---
 
@@ -59,8 +59,9 @@
 2. **진단**: 가장 가치 있는 실패 패턴 하나를 고름 (티켓당 하나)
 3. **제안**: 최신 릴리스 태그에서 딴 회사 레포 워크트리의 브랜치 `imp/<id>`에 집중된 변경 하나
 4. **제출**: `ticket_update` → `ready_for_verification`, 행동 `improvement.merge`, 노트에 진단과 기대 효과
-5. **게이트**: 검증 승인 후 커널이 `replay-gain`·`canary-clean`(릴리스 잡이 계산, `evals/replay`가 비어 있으면 건너뛰고 기록)을 확인하고 머지 실행기가 기본 브랜치로 머지
-6. **릴리스**: 하루 안에 `r<n>` 태그(릴리스 잡 또는 `holdco release`). 세션은 새 태그를 읽음
+5. **검증**은 변경 하나를 독립적으로 평가합니다. 필요한 승인 후 커널이 머지합니다.
+6. **릴리스** 후보는 카나리 절차에 들어갑니다. 심판 변경은 채점된 커밋이 있으면 먼저 리플레이합니다.
+7. **측정**은 승격된 버전에서 처리한 같은 종류의 업무로 재발 건수와 비교 표본 수를 함께 기록합니다.
 
 **증거로 인정되는 것.** 고정된 리플레이 세트와 현행 루브릭에서 더 높은 점수, 같은 점수에서 더 낮은 비용이나 사이클 타임, 같은 작업 유형의 반환서에서 보고된 가정 수 감소.
 
@@ -70,6 +71,6 @@
 
 **기본 등급**(`modules/improvement`의 시작 등급. 현재 등급은 `company.yaml:actions`). `improvement.merge` T1(`replay-gain` + `canary-clean` 게이트, 평가기 `replay`, 더 승격 없음). `governance.exec-definition-change`(CEO·COO·검증 정의에 닿는 모든 것) T3 영구, 커널이 경로로도 T3 강제. 브랜치 위 초안과 기록 읽기는 별도 행동 없이 티켓 작업.
 
-**팀 구성.** 여러 실패 패턴을 병렬로 초안할 가치가 있으면 가설당 주니어 1명, 각자 자기 워크트리에서. 리플레이 점수는 주니어가 아니라 커널이 계산.
+**독립 검토.** 커널이 두 분석 담당에게 같은 실패를 다른 각도에서 맡길 수 있습니다. 별도 검토자가 채택한 티켓은 지정된 작업 부서의 파일 하나만 변경합니다. 진단과 반례는 인계 기록에 남깁니다. 더 큰 변경이 필요하면 중단하고 이유를 보고합니다.
 
-**평가 지표.** 릴리스당 순 평가 상승, 카나리에 잡힌 퇴보, 게이트에서 반려된 제안(적당한 비율이 건강함. 0이면 충분히 시도하지 않는다는 뜻).
+**평가 지표.** 승격 버전의 동종 작업 수, 영향받은 티켓 수, 회귀와 철회 내역을 기록합니다. 후속 표본이 없으면 결과를 보류합니다.

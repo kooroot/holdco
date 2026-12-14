@@ -16,14 +16,15 @@ Use the lowest level that contains the problem. `holdco interrupt <L> <target> -
 |---|---|---|---|---|
 | **L1** | Pause agent | one role (`engineering-senior`, ...) | Its running session is aborted; its tickets get `interrupt_flag` and keep their state and attempts; nothing is re-dispatched until `resume` | One agent looping or misbehaving |
 | **L2** | Pause department | one department | Every session of that department is aborted; its tickets are flagged as in L1 | A department producing bad output |
-| **L3** | Freeze improvement | `*` | No `improvement.merge` executes and no release is tagged; the current release stays live; production continues | Behavior drifting after a release, missed audits, a canary approved |
-| **L4** | Roll back release | `*` | **One-shot**: the kernel restores `org/`, `protocols/`, `improvement/` from the previous release tag, tags a new release, and clears itself. Sessions already running finish on the old tag; new ones read the new tag | A release made things worse |
+| **L3** | Freeze improvement | `*` | Pause Improvement, replays, graduation and release promotion. Production continues on the current release. | Drift, missed audits or approval of a canary |
+| **L4** | Roll back release | `*` | Stop sessions. Restore `org/`, `protocols/`, `improvement/` and `evals/rubrics/` from the previous release, tag the result and clear L4 on success. | A release made things worse |
 | **L5** | Global halt | `*` | All sessions aborted; no dispatch; all T1 envelopes suspended; the Operator revokes credentials by hand | Security incident, runaway spend, legal risk |
 
 ### 2. Mechanics
 
 - Interrupts are issued outside the agents' reach: `control/interrupts.json`, written only by `holdco interrupt` / `holdco resume` and the tripwires, read by the kernel **before every tool call and before every dispatch**. Agents cannot write to it; a blocked tool call tells the agent to stop.
-- L1, L2, L3 and L5 are idempotent and reversible with the matching `holdco resume`. L4 is a one-shot action: it needs no resume and leaves no flag. `holdco init` tags `r0`, so L4 always has a target.
+- Use `holdco resume` to clear L1, L2, L3 or L5. L5 takes precedence over L4. If local edits would be overwritten, L4 stays active while the Operator preserves or resolves them. Rollback leaves the Operator's canaries, labels and unrelated staged files alone.
+- A missing, unreadable or invalid `control/interrupts.json` stops work as L5. Restore a valid control file with the intended interrupts before resuming. The kernel never writes its synthetic halt over the original.
 - A flagged ticket is not penalised: an interrupt never counts as an attempt.
 - L5 suspends envelopes in the kernel; API keys, deploy keys, posting tokens and external delegations are the Operator's to revoke and re-issue deliberately, since no session holds them.
 - Every interrupt is logged with its level, reason, and time. Agents may file a post-compliance note (Article 7.2) in their session report.
@@ -54,7 +55,7 @@ The kernel raises an interrupt without waiting for the Operator when a hard limi
 
 | Tripwire | Level |
 |---|---|
-| Department spend > `company.yaml:policy.tripwires.dept_spend_spike_x`× its weekly hourly average in 1 hour | L2 on that department |
+| Department usage in one hour exceeds both `policy.tripwires.dept_spend_spike_x` × the hourly average and `budget.session_max_usd` after 24 h of history | Metered budget raises L2. Advisory budget warns once per hour per department. |
 | Total spend reaches 100% of any envelope | L2 on the spending department |
 | Same tool error repeated > `company.yaml:policy.tripwires.loop_threshold` times by one session | L1 on that role |
 | Write attempt to a locked path | L1 + Operator alert |
@@ -84,14 +85,15 @@ The kernel raises an interrupt without waiting for the Operator when a hard limi
 |---|---|---|---|---|
 | **L1** | 에이전트 정지 | 역할 하나 | 실행 중 세션 중단. 티켓에 `interrupt_flag`가 붙고 상태·시도 횟수 유지, `resume`까지 재배정 없음 | 한 에이전트가 루프를 돌거나 오작동 |
 | **L2** | 부서 정지 | 부서 하나 | 그 부서의 모든 세션 중단, 티켓은 L1과 같이 플래그 | 한 부서가 나쁜 산출물을 냄 |
-| **L3** | 개선 동결 | `*` | `improvement.merge` 실행과 릴리스 태그 중단, 현재 릴리스 유지, 생산은 계속 | 릴리스 후 행동 표류, 감사 누락, 카나리 승인 |
-| **L4** | 릴리스 롤백 | `*` | **일회성**: 커널이 `org/`, `protocols/`, `improvement/`를 직전 릴리스 태그로 복원하고 새 릴리스를 태그한 뒤 스스로 해제. 실행 중 세션은 옛 태그로 끝내고 새 세션은 새 태그를 읽음 | 릴리스가 상황을 악화시킴 |
+| **L3** | 개선 동결 | `*` | 개선 작업, 재평가, 승격, 릴리스 배포를 중단. 현재 릴리스에서 생산은 계속 | 행동 변화, 감사 누락, 카나리 승인 |
+| **L4** | 릴리스 롤백 | `*` | 세션 중단 후 직전 태그에서 `org/`, `protocols/`, `improvement/`, `evals/rubrics/`를 복원. 새 릴리스 태그 생성에 성공하면 스스로 해제 | 릴리스 후 상태 악화 |
 | **L5** | 전체 정지 | `*` | 모든 세션 중단, 디스패치 없음, 모든 T1 위임 범위 정지. 자격증명 회수는 운영자가 직접 | 보안 사고, 지출 폭주, 법적 위험 |
 
 ### 2. 동작 방식
 
 - 인터럽트는 에이전트의 손이 닿지 않는 `control/interrupts.json`에 걸립니다. `holdco interrupt`/`resume`와 트립와이어만 쓰고, 커널이 **매 툴 호출 전과 매 디스패치 전에** 읽습니다. 에이전트는 쓸 수 없고, 차단된 툴 호출은 멈추라고 알려줍니다.
-- L1·L2·L3·L5는 멱등적이며 짝이 되는 `holdco resume`으로 해제합니다. L4는 일회성이라 해제가 필요 없고 플래그를 남기지 않습니다. `holdco init`이 `r0`를 태그하므로 L4는 항상 대상이 있습니다.
+- L1·L2·L3·L5는 `holdco resume`으로 해제합니다. L5가 L4보다 우선합니다. 로컬 수정 사항을 덮어써야 하는 경우 운영자가 정리할 때까지 L4를 유지합니다. 운영자의 카나리, 채점 자료와 관련 없는 스테이징 파일은 그대로 둡니다.
+- `control/interrupts.json`이 없거나 읽히지 않거나 형식이 잘못되면 L5처럼 중단합니다. 기존 인터럽트가 보존되도록 파일을 복구해야 합니다. 커널이 임시 중단 상태로 원본을 덮어쓰지 않습니다.
 - 플래그된 티켓은 불이익이 없습니다. 인터럽트는 시도 횟수에 들어가지 않습니다.
 - L5는 커널 안의 위임 범위를 정지합니다. API 키, 배포 키, 게시 토큰, 온체인 위임은 어떤 세션도 갖고 있지 않으므로 운영자가 직접 회수하고 의도적으로 다시 발급합니다.
 - 모든 인터럽트는 단계, 사유, 시각과 함께 기록됩니다. 에이전트는 세션 보고에 따른 뒤 의견을 남길 수 있습니다(제7조 2항).
@@ -100,7 +102,7 @@ The kernel raises an interrupt without waiting for the Operator when a hard limi
 
 ### 3. 자동 트립와이어
 
-경성 한도를 넘으면 커널이 운영자를 기다리지 않고 인터럽트를 겁니다. 트립와이어는 멈추기만 하고 절대 재개하지 않습니다. 위 표와 같습니다: 부서 지출 급증 → L2, 위임 범위 100% 소진 → L2, 같은 툴 오류 반복 → L1, 잠긴 경로 쓰기 시도 → L1 + 경보, COO의 카나리 승인 → L3 + 강등 + 경보, 주간 감사 `policy.audit.freeze_after_missed`회 연속 누락 → L3, 릴리스 후 `policy.release.watch` 안에 그 릴리스에 기인한 강등·트립와이어 → L4, 시크릿 패턴 → L5.
+경성 한도를 넘으면 커널이 운영자를 기다리지 않고 인터럽트를 겁니다. 트립와이어는 멈추기만 하고 절대 재개하지 않습니다. 위 표와 같습니다: 부서 지출 급증 → 종량제는 L2, 구독형 안내 모드는 부서별 시간당 한 번 경고, 위임 범위 100% 소진 → L2, 같은 툴 오류 반복 → L1, 잠긴 경로 쓰기 시도 → L1 + 경보, COO의 카나리 승인 → L3 + 강등 + 경보, 주간 감사 `policy.audit.freeze_after_missed`회 연속 누락 → L3, 릴리스 후 `policy.release.watch` 안에 그 릴리스에 기인한 강등·트립와이어 → L4, 시크릿 패턴 → L5.
 
 ### 4. 롤백
 

@@ -81,7 +81,7 @@ try {
   if (!argv.includes("--no-install")) {
     if (fromCheckout) {
       // register the checkout's packages as global bun links, so the company's link: deps resolve
-      for (const pkg of ["kernel", "engine-claude", "engine-codex"]) {
+      for (const pkg of ["kernel", "engine-claude", "engine-codex", "engine-agy"]) {
         if (spawnSync("bun", ["link"], { cwd: resolve(checkoutPackages, pkg), stdio: "pipe" }).status !== 0) throw new Error(`bun link failed in packages/${pkg}`)
       }
     }
@@ -95,7 +95,7 @@ try {
 
   const engines = Object.entries(r.config.engines) as Array<[string, { auth?: string; auth_env?: string }]>
   const keys = engines.flatMap(([, e]) => ((e.auth ?? "api_key") === "api_key" && e.auth_env ? [e.auth_env] : []))
-  const logins = engines.flatMap(([id, e]) => (e.auth === "subscription" ? [id === "claude" ? "claude login (Claude Pro/Max; usage comes from your plan)" : "codex login (ChatGPT; auth.json is copied into each session)"] : []))
+  const logins = engines.flatMap(([id, e]) => (e.auth === "subscription" || id === "agy" ? [id === "claude" ? "claude login (Claude Pro/Max; usage comes from your plan)" : id === "agy" ? "agy login (Antigravity subscription; models read from `agy models`)" : "codex login (ChatGPT; auth.json is copied into each session)"] : []))
   const alerts = r.config.alerts.channels.map((c) => ("bot_token_env" in c ? c.bot_token_env : "webhook_env" in c ? c.webhook_env : c.url_env))
   console.log(`
   Left for you (the Operator):

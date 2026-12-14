@@ -26,7 +26,7 @@ Open questions
 | Action | Tier |
 |---|---|
 | `research.report` (internal) | T0 |
-| `research.paid-source` (paid data sources, third-party APIs) | T1 within the `paid-data` envelope |
+| `research.paid-source` (paid data sources, third-party APIs) | T1 within `paid-data` with an Operator-declared `max_cost_usd`. An unknown cost requires T3. |
 | Contacting anyone outside the company | no shipped action: the Operator registers it as `operator.contact` (T3, never) and performs it by hand |
 
 **Team shape.** Narrow factual question → senior alone. Broad question with independent sub-questions → split across 2–5 juniors, one sub-question each. Contested or high-stakes question → 2 juniors research the same question independently (compete), senior reconciles disagreements.
@@ -48,7 +48,7 @@ Open questions
 
 **평가기.** `evals/rubrics/research.md` — 인용이 열리고 주장을 뒷받침하는가, 물은 질문에 답했는가, 주제에 맞는 최신성인가.
 
-**기본 등급**(`modules/research`의 시작 등급. 현재 등급은 `company.yaml:actions`). `research.report` T0, `research.paid-source`(유료 데이터·API)는 `paid-data` 범위 내 T1. 회사 밖 연락은 출하된 행동이 없으므로 운영자가 `operator.contact`(T3, 영구)로 등록하고 직접 수행.
+**기본 등급**(`modules/research`의 시작 등급. 현재 등급은 `company.yaml:actions`). `research.report` T0, `research.paid-source`(유료 데이터·API)는 운영자가 `max_cost_usd`를 명시하고 `paid-data` 범위 내이면 T1. 금액을 모르면 T3. 회사 밖 연락은 출하된 행동이 없으므로 운영자가 `operator.contact`(T3, 영구)로 등록하고 직접 수행.
 
 **팀 구성.** 좁은 사실 질문은 시니어 단독. 독립된 하위 질문이 있는 넓은 질문은 주니어 2~5명에게 하나씩 분할. 논쟁적이거나 중요한 질문은 주니어 2명이 같은 질문을 독립적으로 조사(경쟁)하고 시니어가 이견을 조정.
 
