@@ -1,8 +1,9 @@
-import type { ReactNode } from "react"
+import { Fragment, type ReactNode } from "react"
 import { cx } from "zyzz"
 import { style, vars } from "../../zyzz.config.ts"
 import { useAct, useSnapshot } from "../hooks.ts"
-import { cn, Button, Empty, Head, Pill, ui } from "../ui.tsx"
+import { Button, Empty, Head, Pill, ui } from "../ui.tsx"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger } from "../components/ui/select.tsx"
 import { t, useLang } from "../i18n.ts"
 
 const st = {
@@ -10,7 +11,19 @@ const st = {
   row: style({ display: "flex", gap: "12px !custom", justifyContent: "center", flexWrap: "wrap" }),
   depts: style({ alignItems: "stretch" }),
   connector: style({ width: "2px !custom", height: "22px !custom", backgroundColor: "lineStrong" }),
-  seat: style({ backgroundColor: "surface", border: `1px solid ${vars.color.line} !custom`, borderRadius: "lg", padding: "12px 14px !custom", minWidth: "190px !custom", maxWidth: "240px !custom", display: "grid", gap: "6px !custom", alignContent: "start" }),
+  seat: style({
+    backgroundColor: "surface",
+    border: `1px solid ${vars.color.line} !custom`,
+    borderRadius: "lg",
+    padding: "12px 14px !custom",
+    width: "240px !custom",
+    minWidth: "220px !custom",
+    maxWidth: "260px !custom",
+    boxSizing: "border-box",
+    display: "grid",
+    gap: "6px !custom",
+    alignContent: "start",
+  }),
   human: style({ borderColor: "signal", borderWidth: "2px !custom" }),
   exec: style({ borderColor: "kernel" }),
   judge: style({ borderStyle: "dashed", borderColor: "kernel" }),
@@ -18,7 +31,41 @@ const st = {
   what: style({ fontSize: "12.5px !custom", color: "muted", lineHeight: 1.4 }),
   acts: style({ display: "flex", flexWrap: "wrap", gap: "4px !custom", marginTop: "2px !custom" }),
   actTag: style({ fontFamily: "mono", fontSize: "10.5px !custom", padding: "1px 6px !custom", backgroundColor: "surface2", borderRadius: "sm", color: "muted" }),
+  providerTag: style({
+    fontFamily: "mono",
+    fontSize: "10px !custom",
+    fontWeight: 700,
+    padding: "1px 5px !custom",
+    borderRadius: "sm",
+    backgroundColor: "surface2",
+    color: "muted",
+    flex: "none",
+    textTransform: "uppercase",
+    letterSpacing: "0.02em",
+  }),
+  modelText: style({
+    fontFamily: "mono",
+    fontSize: "12px !custom",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  }),
+  effortBadge: style({
+    fontFamily: "mono",
+    fontSize: "10.5px !custom",
+    color: "muted",
+    marginTop: "2px !custom",
+  }),
 }
+
+const PROVIDER_META: Record<string, { label: string; badge: string; order: number }> = {
+  claude: { label: "Claude Code", badge: "claude", order: 0 },
+  codex: { label: "OpenAI Codex", badge: "codex", order: 1 },
+  agy: { label: "Antigravity (agy)", badge: "agy", order: 2 },
+}
+
+const providerLabel = (id: string) => PROVIDER_META[id]?.label ?? id
+const providerBadge = (id: string) => PROVIDER_META[id]?.badge ?? id
 
 export const Org = () => {
   const q = useSnapshot()
@@ -28,21 +75,75 @@ export const Org = () => {
   if (!S) return <Empty>{t("Loading…")}</Empty>
   const o = S.org
   const live = (kind: string) => { const n = S.running.filter((r) => r.kind === kind).length; return n ? <Pill tone="kernel">{t("{n} live", { n })}</Pill> : null }
+
   const ModelSelect = ({ role, current }: { role: string; current: string }) => {
-    const parts = current.split(":"); const base = parts.slice(0, 2).join(":"); const effort = parts[2]
-    const opts = o.engines.flatMap((e) => (o.models[e] ?? []).map((m) => `${e}:${m}`))
-    if (!opts.includes(base)) opts.unshift(base)
-    return <div {...ui.row()} style={{ gap: 6 }}><select {...cn(ui.input(), ui.select(), ui.small())} value={base} onChange={(e) => { const next = e.target.value + (effort && e.target.value.startsWith("codex:") ? `:${effort}` : ""); void act({ kind: "role_set", revision: S.settings.revision, role, assignment: next }, `${role} → ${next}`) }}>{opts.map((v) => { const why = o.unavailable[v]; return <option key={v} value={v} disabled={why !== undefined && v !== base} title={why}>{why ? `${v} — ${t("needs a newer Codex client")}` : v}</option> })}</select>{effort ? <span {...cn(ui.muted(), ui.small())}>{effort}</span> : null}</div>
+    const parts = current.split(":")
+    const currentEngine = parts[0] ?? ""
+    const currentModel = parts[1] ?? ""
+    const base = `${currentEngine}:${currentModel}`
+    const effort = parts[2]
+
+    const engines = [...new Set([...o.engines, ...(currentEngine ? [currentEngine] : [])])]
+      .sort((a, b) => (PROVIDER_META[a]?.order ?? 99) - (PROVIDER_META[b]?.order ?? 99))
+
+    const groups = engines
+      .map((engine) => {
+        const raw = [...(o.models[engine] ?? [])]
+        if (engine === currentEngine && currentModel && !raw.includes(currentModel)) raw.unshift(currentModel)
+        return { engine, label: providerLabel(engine), items: raw }
+      })
+      .filter((g) => g.items.length > 0)
+
+    const onSelect = (value: string) => {
+      if (value === base) return
+      const next = value + (effort && value.startsWith("codex:") ? `:${effort}` : "")
+      void act({ kind: "role_set", revision: S.settings.revision, role, assignment: next }, `${role} → ${next}`)
+    }
+
+    return (
+      <div style={{ minWidth: 0 }}>
+        <Select value={base} onValueChange={onSelect}>
+          <SelectTrigger aria-label={`${role} model`}>
+            <span {...st.providerTag()}>{providerBadge(currentEngine)}</span>
+            <span {...st.modelText()}>{currentModel || base}</span>
+          </SelectTrigger>
+          <SelectContent>
+            {groups.map((g, idx) => (
+              <Fragment key={g.engine}>
+                {idx > 0 ? <SelectSeparator /> : null}
+                <SelectGroup>
+                  <SelectLabel>{g.label}</SelectLabel>
+                  {g.items.map((model) => {
+                    const val = `${g.engine}:${model}`
+                    const why = o.unavailable[val]
+                    return (
+                      <SelectItem key={val} value={val} disabled={why !== undefined && val !== base} title={why}>
+                        {why ? `${model} — ${t("needs a newer Codex client")}` : model}
+                      </SelectItem>
+                    )
+                  })}
+                </SelectGroup>
+              </Fragment>
+            ))}
+          </SelectContent>
+        </Select>
+        {effort ? <div {...st.effortBadge()}>{effort}</div> : null}
+      </div>
+    )
   }
+
   const Seat = ({ cls, who, what, role, current, extra }: { cls?: { className: string }; who: string; what: ReactNode; role?: string; current?: string | undefined; extra?: ReactNode }) => (
     <div className={cls ? `${st.seat().className} ${cls.className}` : st.seat().className}><div {...st.who()}>{who}</div><div {...st.what()}>{what}</div>{role && current ? <ModelSelect role={role} current={current} /> : null}{extra}</div>
   )
-  const ENGINE_LABEL: Record<string, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity (agy)" }
   const availableEngines = S.engine_clients.available ?? []
   const verif = S.budget.shares.find((x) => x.department === "verification")
   return (
     <>
-      <Head title={t("Organization")} lead={t("Who reports to whom, what each seat runs on, and what it is allowed to do. Change a model here; company.yaml is committed.")} right={availableEngines.length > 0 ? <div {...ui.row()} style={{ gap: 6 }}>{availableEngines.map((id) => <Button key={id} sm onClick={() => void act({ kind: "engine_enable", engine: id as "claude" | "codex" | "agy" }, t("Enable {name}", { name: ENGINE_LABEL[id] ?? id }))}>{t("Enable {name}", { name: ENGINE_LABEL[id] ?? id })}</Button>)}</div> : undefined} />
+      <Head
+        title={t("Organization")}
+        lead={t("Who reports to whom, what each seat runs on, and what it is allowed to do. Change a model here; company.yaml is committed.")}
+        right={availableEngines.length > 0 ? <div {...ui.row()} style={{ gap: 6 }}>{availableEngines.map((id) => <Button key={id} sm onClick={() => void act({ kind: "engine_enable", engine: id as "claude" | "codex" | "agy" }, t("Enable {name}", { name: providerLabel(id) }))}>{t("Enable {name}", { name: providerLabel(id) })}</Button>)}</div> : undefined}
+      />
       <div {...st.chart()}>
         <div {...st.row()}><Seat cls={st.human()} who={t("You · Operator")} what={t("company.yaml, approvals, weekly grading, interrupts")} /></div>
         <div {...st.connector()} />
