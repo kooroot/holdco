@@ -5,7 +5,7 @@
  */
 import { readSessionEvents } from "../supervisor/journal.ts"
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import * as NodePath from "node:path"
 import { Exit, Schema } from "effect"
 import { assignmentFor, CompanyConfig, ENGINE_IDS, type EngineId, type RoleKind, ROLE_KINDS, type Tier } from "../config/company.ts"
@@ -613,6 +613,32 @@ export const act = async (ctx: DashboardContext, a: Action): Promise<Record<stri
       const exit = Schema.decodeUnknownExit(CompanyConfig, { errors: "all" })({ ...config, engines: { ...config.engines, [a.engine]: entry } })
       if (Exit.isFailure(exit)) throw new ActionError(`refused: ${String(exit.cause).slice(0, 300)}`)
       ctx.saveConfig(exit.value, `engines: enable ${a.engine}`, config)
+      // Ensure the company's package.json depends on @holdco/engine-<id> and install it when node_modules exists.
+      const pkgPath = NodePath.join(ctx.root, "package.json")
+      if (existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { dependencies?: Record<string, string> }
+          const deps = pkg.dependencies ?? {}
+          const depName = `@holdco/engine-${a.engine}`
+          if (deps[depName] === undefined) {
+            const kernel = deps["@holdco/kernel"] ?? "*"
+            deps[depName] = kernel.startsWith("link:") ? `link:${depName}` : kernel
+            writeFileSync(pkgPath, `${JSON.stringify({ ...pkg, dependencies: deps }, null, 2)}\n`)
+            if (existsSync(NodePath.join(ctx.root, "node_modules"))) spawnSync("bun", ["install"], { cwd: ctx.root, stdio: "pipe" })
+          }
+        } catch { /* non-fatal; operator can run bun install */ }
+      }
+      // Hot-load into the running supervisor when available so models & quota work without restarting.
+      if (ctx.supervisor) {
+        try {
+          const mod = await import(Bun.resolveSync(`@holdco/engine-${a.engine}`, ctx.root))
+          if (mod.engine) {
+            ctx.supervisor.registerEngine(a.engine, mod.engine)
+            ctx.supervisor.config = exit.value
+            void ctx.supervisor.pollQuota(now)
+          }
+        } catch { /* supervisor restart will pick it up */ }
+      }
       clientCache.delete(ctx.root)
       return { ok: true, note: `${a.engine} enabled (${entry.auth}); pick its models on the Organization page` }
     }

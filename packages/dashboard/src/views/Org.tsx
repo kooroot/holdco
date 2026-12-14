@@ -2,7 +2,7 @@ import type { ReactNode } from "react"
 import { cx } from "zyzz"
 import { style, vars } from "../../zyzz.config.ts"
 import { useAct, useSnapshot } from "../hooks.ts"
-import { cn, Empty, Head, Pill, ui } from "../ui.tsx"
+import { cn, Button, Empty, Head, Pill, ui } from "../ui.tsx"
 import { t, useLang } from "../i18n.ts"
 
 const st = {
@@ -37,10 +37,12 @@ export const Org = () => {
   const Seat = ({ cls, who, what, role, current, extra }: { cls?: { className: string }; who: string; what: ReactNode; role?: string; current?: string | undefined; extra?: ReactNode }) => (
     <div className={cls ? `${st.seat().className} ${cls.className}` : st.seat().className}><div {...st.who()}>{who}</div><div {...st.what()}>{what}</div>{role && current ? <ModelSelect role={role} current={current} /> : null}{extra}</div>
   )
+  const ENGINE_LABEL: Record<string, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity (agy)" }
+  const availableEngines = S.engine_clients.available ?? []
   const verif = S.budget.shares.find((x) => x.department === "verification")
   return (
     <>
-      <Head title={t("Organization")} lead={t("Who reports to whom, what each seat runs on, and what it is allowed to do. Change a model here; company.yaml is committed.")} />
+      <Head title={t("Organization")} lead={t("Who reports to whom, what each seat runs on, and what it is allowed to do. Change a model here; company.yaml is committed.")} right={availableEngines.length > 0 ? <div {...ui.row()} style={{ gap: 6 }}>{availableEngines.map((id) => <Button key={id} sm onClick={() => void act({ kind: "engine_enable", engine: id as "claude" | "codex" | "agy" }, t("Enable {name}", { name: ENGINE_LABEL[id] ?? id }))}>{t("Enable {name}", { name: ENGINE_LABEL[id] ?? id })}</Button>)}</div> : undefined} />
       <div {...st.chart()}>
         <div {...st.row()}><Seat cls={st.human()} who={t("You · Operator")} what={t("company.yaml, approvals, weekly grading, interrupts")} /></div>
         <div {...st.connector()} />

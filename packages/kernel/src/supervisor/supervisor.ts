@@ -224,7 +224,7 @@ export class Supervisor {
   readonly bootId = randomUUID()
   readonly running = new Map<string, Running>()
   private readonly support = new Map<Promise<unknown>, ModelHold & { role: SupportRole; engine: EngineId }>()
-  private readonly engines: ReadonlyMap<EngineId, Engine>
+  private readonly engines: Map<EngineId, Engine>
   private readonly env: Record<string, string | undefined>
   private readonly log: (line: string) => void
   private org: Org
@@ -259,7 +259,7 @@ export class Supervisor {
     this.notifier = opts.notifier ?? consoleNotifier
     this.decideSandbox = opts.decideSandbox ?? decideSandbox
     this.random = opts.random ?? Math.random
-    this.engines = opts.engines
+    this.engines = new Map(opts.engines)
     this.env = opts.env ?? process.env
     this.log = opts.log ?? ((l) => console.log(l))
     this.org = Org.load(opts.companyRoot)
@@ -1639,6 +1639,12 @@ export class Supervisor {
     this.org = Org.load(this.root)
     void this.notifier.send("info", this.say(`release ${tag}: ${note}`, `릴리스 ${tag}: ${note}`))
     return tag
+  }
+
+  /** Hot-register an engine adapter enabled at runtime (e.g. via dashboard Settings → Engines). */
+  registerEngine(id: EngineId, engine: Engine): void {
+    engine.useCompany?.(this.root)
+    this.engines.set(id, engine)
   }
 
   /** Models reported by a loaded engine adapter (filtering hidden entries). */
