@@ -68,6 +68,52 @@ const PROVIDER_META: Record<string, { label: string; badge: string; order: numbe
 const providerLabel = (id: string) => PROVIDER_META[id]?.label ?? id
 const providerBadge = (id: string) => PROVIDER_META[id]?.badge ?? id
 
+const EFFORT_RANK: Record<string, number> = { persistent: 6, ultra: 5, max: 5, xhigh: 4, high: 3, medium: 2, low: 1 }
+const CODEX_TIER_RANK: Record<string, number> = { astra: 4, sol: 3, terra: 2, luna: 1 }
+const CLAUDE_RANK: Record<string, number> = { fable: 4, opus: 3, sonnet: 2, haiku: 1 }
+const AGY_FAMILY_RANK: Record<string, number> = { neon: 5, hydrogen: 4, carbon: 3, orchestrator: 2, opus: 1, sonnet: 0 }
+
+const parseVer = (name: string): [number, number] => {
+  const m = /(?:^|-)(\d+)(?:[.-](\d+))?(?=-|$)/.exec(name)
+  return m ? [Number(m[1] ?? 0), Number(m[2] ?? 0)] : [-1, -1]
+}
+const cmpVerDesc = (a: string, b: string): number => {
+  const [amaj, amin] = parseVer(a)
+  const [bmaj, bmin] = parseVer(b)
+  return bmaj !== amaj ? bmaj - amaj : bmin - amin
+}
+const effortRank = (name: string): number => {
+  const m = /-(persistent|ultra|max|xhigh|high|medium|low)$/i.exec(name)
+  return m ? (EFFORT_RANK[m[1]!.toLowerCase()] ?? 0) : 0
+}
+
+/** Sort each provider's models newest & flagship-first so the latest releases sit at the top. */
+const sortModels = (engine: string, list: ReadonlyArray<string>): Array<string> => {
+  const copy = [...list]
+  if (engine === "claude") {
+    return copy.sort((a, b) => (CLAUDE_RANK[b] ?? 0) - (CLAUDE_RANK[a] ?? 0) || cmpVerDesc(a, b) || a.localeCompare(b))
+  }
+  if (engine === "codex") {
+    const tier = (m: string) => {
+      for (const [k, r] of Object.entries(CODEX_TIER_RANK)) if (m.includes(k)) return r
+      return 0
+    }
+    return copy.sort((a, b) => cmpVerDesc(a, b) || tier(b) - tier(a) || effortRank(b) - effortRank(a) || a.localeCompare(b))
+  }
+  if (engine === "agy") {
+    const isGemini = (m: string) => /^gemini/i.test(m)
+    const family = (m: string) => {
+      for (const [k, r] of Object.entries(AGY_FAMILY_RANK)) if (m.includes(k)) return r
+      return -1
+    }
+    return copy.sort((a, b) => {
+      if (isGemini(a) !== isGemini(b)) return isGemini(a) ? -1 : 1
+      return cmpVerDesc(a, b) || family(b) - family(a) || effortRank(b) - effortRank(a) || a.localeCompare(b)
+    })
+  }
+  return copy.sort((a, b) => cmpVerDesc(a, b) || a.localeCompare(b))
+}
+
 interface ModelSelectProps {
   org: Snapshot["org"]
   revision: string
@@ -90,8 +136,8 @@ const ModelSelect = ({ org, revision, role, current, act }: ModelSelectProps) =>
   const groups = engines
     .map((engine) => {
       const raw = [...(org.models[engine] ?? [])]
-      if (engine === currentEngine && currentModel && !raw.includes(currentModel)) raw.unshift(currentModel)
-      return { engine, label: providerLabel(engine), items: raw }
+      if (engine === currentEngine && currentModel && !raw.includes(currentModel)) raw.push(currentModel)
+      return { engine, label: providerLabel(engine), items: sortModels(engine, raw) }
     })
     .filter((g) => g.items.length > 0)
 
