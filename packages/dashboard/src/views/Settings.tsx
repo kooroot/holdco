@@ -89,7 +89,7 @@ const Projects = ({ S, act }: { S: Snapshot; act: ReturnType<typeof useAct> }) =
   )
 }
 
-const engineRow = style({ display: "grid", gridTemplateColumns: "88px 1fr auto !custom", gap: "md", alignItems: "center", paddingBlock: "8px !custom", borderTopWidth: "1px !custom", borderTopStyle: "solid", borderTopColor: "line" })
+const engineRow = style({ display: "grid", gridTemplateColumns: "136px 1fr auto !custom", gap: "md", alignItems: "center", paddingBlock: "8px !custom", borderTopWidth: "1px !custom", borderTopStyle: "solid", borderTopColor: "line" })
 const failureBox = style({ whiteSpace: "pre-wrap", fontFamily: "mono", fontSize: "12px !custom", color: "bad", margin: "0 !custom" })
 const STALE_MS = 12 * 3600_000
 
@@ -147,6 +147,7 @@ const Engines = ({ S, refresh }: { S: Snapshot; refresh: () => void }) => {
             <div {...ui.row()} style={{ gap: 6 }}>
               {r.fault ? <Button sm disabled={busy !== null} title={t("Start a session on this engine at the next tick instead of waiting. Use it after logging in again or adding credit.")} onClick={() => void run(`resume:${r.engine}`, { kind: "engine_resume", engine: r.engine as EngineName })}>{t("Try now")}</Button> : null}
               {r.update ? <Button sm tone="primary" disabled={busy !== null} onClick={() => void run(`update:${r.engine}`, { kind: "engine_update", engine: r.engine as EngineName, version: r.update as string }, r.engine)}>{busy === `update:${r.engine}` ? t("Installing and checking…") : t("Update to {v}", { v: r.update })}</Button> : null}
+              {!r.update && r.engine === "agy" ? <Button sm disabled={busy !== null} title={t("Run `agy update` and re-check the kernel hook.")} onClick={() => void run(`update:${r.engine}`, { kind: "engine_update", engine: "agy" }, r.engine)}>{busy === `update:${r.engine}` ? t("Updating…") : t("Update")}</Button> : null}
               {(r.from === "company" || r.unverified) && r.update !== r.shipped ? <Button sm disabled={busy !== null} title={t("Remove this company's install; sessions go back to the client the kernel ships with.")} onClick={() => void run(`revert:${r.engine}`, { kind: "engine_revert", engine: r.engine as EngineName }, r.engine)}>{t("Back to {v}", { v: r.shipped ?? "?" })}</Button> : null}
             </div>
           </div>

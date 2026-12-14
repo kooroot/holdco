@@ -27,14 +27,21 @@ export const CLIENT_PACKAGE: Readonly<Record<EngineId, string>> = { claude: "@an
 /** Engines whose client is a standalone host CLI (not an npm SDK package). */
 const isHostCliEngine = (engine: EngineId): boolean => engine === "agy"
 
-const hostCliVersion = (cmd: string): string | undefined => {
+const findHostCli = (cmd: string): string | undefined => {
   const candidates = [cmd, `${process.env["HOME"] ?? ""}/.local/bin/${cmd}`, `/opt/homebrew/bin/${cmd}`, `/usr/local/bin/${cmd}`]
   for (const bin of candidates) {
-    const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5_000 })
-    if (r.status === 0) {
-      const m = /\b(\d+\.\d+\.\d+(?:-[\w.]+)?)\b/.exec(`${r.stdout ?? ""}${r.stderr ?? ""}`)
-      if (m) return m[1]
-    }
+    if (existsSync(bin)) return bin
+  }
+  const which = spawnSync("which", [cmd], { encoding: "utf8", timeout: 5_000 })
+  return which.status === 0 && which.stdout.trim() ? which.stdout.trim() : undefined
+}
+
+const hostCliVersion = (cmd: string): string | undefined => {
+  const bin = findHostCli(cmd) ?? cmd
+  const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5_000 })
+  if (r.status === 0) {
+    const m = /\b(\d+\.\d+\.\d+(?:-[\w.]+)?)\b/.exec(`${r.stdout ?? ""}${r.stderr ?? ""}`)
+    if (m) return m[1]
   }
   return undefined
 }
@@ -230,9 +237,22 @@ export interface ClientChange { readonly engine: EngineId; readonly from: string
  * was there and throws with the failing lines.
  */
 export const updateClient = async (company: string, engine: EngineId, version: string | undefined, deps: ClientDeps = liveClientDeps): Promise<ClientChange> => {
-  if (isHostCliEngine(engine)) throw new ClientError(`${engine} is managed by the host CLI itself; run \`${CLIENT_PACKAGE[engine]} update\``)
   const before = clientState(company, engine)
   if (before.from === "missing") throw new ClientError(`engine '${engine}' is not installed in this company (holdco models preset installs it)`)
+  if (isHostCliEngine(engine)) {
+    const bin = findHostCli(before.package)
+    if (!bin) throw new ClientError(`${before.package} CLI not found on this host`)
+    const r = spawnSync(bin, ["update"], { encoding: "utf8", timeout: 5 * 60_000, env: process.env })
+    const output = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim()
+    if (r.status !== 0) throw new ClientError(`${before.package} update failed: ${output.split("\n").at(-1) ?? `exit ${r.status ?? "?"}`}`)
+    const after = hostCliVersion(before.package)
+    const failures = deps.verify(company, engine)
+    if (failures.length > 0) throw new ClientError(`${before.package} ${after ?? ""} failed kernel checks after update:\n${failures.join("\n")}`)
+    const note = after && before.version && after !== before.version
+      ? `${engine} CLI updated ${before.version} → ${after}; sessions started from now on run on it`
+      : `${engine} CLI ${after ?? before.version ?? "?"} is already up to date`
+    return { engine, from: before.version, to: after ?? before.version, note }
+  }
   const target = version ?? (await deps.lookup(before.package))
   if (!/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(target)) throw new ClientError(`'${target}' is not a version`)
   if (target === before.version) return { engine, from: before.version, to: target, note: `already on ${target}` }

@@ -165,6 +165,7 @@ const KO: Record<string, string> = {
   // org
   "Engines": "엔진", "The Claude Code, Codex, and Antigravity (agy) clients sessions run on. An update is kept only if the kernel's sandbox and hook checks pass on it; otherwise the previous one is put back.": "세션이 실제로 돌아가는 Claude Code·Codex·Antigravity(agy) 클라이언트입니다. 업데이트는 커널의 샌드박스·훅 검사를 통과할 때만 유지되고, 실패하면 이전 버전으로 되돌립니다.",
   "Add engine:": "엔진 추가:", "Enable {name}": "{name} 활성화", "Enabling…": "활성화 중…",
+  "Update": "업데이트", "Updating…": "업데이트 중…", "Run `agy update` and re-check the kernel hook.": "`agy update`를 실행하고 커널 훅 검사를 다시 수행합니다.",
   "Check for updates": "업데이트 확인", "Checking…": "확인 중…", "updated here": "여기서 업데이트함", "not installed": "설치 안 됨", "{v} available": "{v} 나옴", "up to date": "최신",
   "Installed by this company; the kernel ships {v}": "이 회사에 설치한 버전입니다. 커널 기본은 {v}", "{v} is installed here but its checks have not passed, so it is not used.": "{v}이(가) 설치돼 있지만 검사를 통과하지 않아 쓰지 않습니다.",
   "Could not check: {e}": "확인 실패: {e}",

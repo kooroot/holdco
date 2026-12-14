@@ -38,6 +38,54 @@ const st = {
 
 const Count = ({ n, hot }: { n: number; hot?: boolean }) => (n === 0 ? null : <span {...cx(st.count(), hot && st.countHot())}>{n}</span>)
 
+type QuotaItem = NonNullable<ReturnType<typeof useSnapshot>["data"]>["quotas"][number]
+const shortWin = (label: string) => label.replace(/\s*\([^)]*\)\s*/g, "").replace("-hour", "h").replace("-day", "d").replace("weekly", "7d").trim()
+
+const SidebarQuota = ({ q, now }: { q: QuotaItem; now: number }) => {
+  const tip = q.verdict.reason ?? t("{e} plan limits · from {s}", { e: q.engine, s: q.source === "endpoint" ? t("the usage endpoint") : t("the last session") })
+  const badge = q.verdict.kind !== "ok" ? ` · ${q.verdict.kind === "pause" ? t("paused") : t("pacing")}` : ""
+  const grouped = new Map<string, Array<QuotaItem["windows"][number]>>()
+  for (const w of q.windows) {
+    const m = /\(([^)]+)\)/.exec(w.label)
+    if (m) {
+      const g = m[1] as string
+      grouped.set(g, [...(grouped.get(g) ?? []), w])
+    }
+  }
+  if (grouped.size > 0 && q.windows.length > 2) {
+    return (
+      <div title={tip} style={{ display: "grid", gap: 4 }}>
+        <div {...cn(st.status(), ui.num())}>
+          <span>{q.engine}{badge}</span>
+        </div>
+        {[...grouped.entries()].map(([group, ws]) => {
+          const ordered = [...ws].sort((a, b) => (a.id.includes("5h") ? -1 : b.id.includes("5h") ? 1 : a.id.localeCompare(b.id)))
+          const peak = Math.max(...ordered.map((w) => w.used_pct), 0)
+          const groupTip = ordered.map((w) => `${group} ${shortWin(w.label)} ${Math.round(w.used_pct)}%${w.resets_at ? ` (↻ ${left(w.resets_at - now)})` : ""}`).join(" · ")
+          return (
+            <div key={group}>
+              <div {...cn(st.status(), ui.num())} style={{ fontSize: "11.5px", gap: 6 }}>
+                <span style={{ whiteSpace: "nowrap" }}>{group}</span>
+                <span style={{ marginLeft: "auto", whiteSpace: "nowrap" }}>{ordered.map((w) => `${shortWin(w.label)} ${Math.round(w.used_pct)}%`).join(" · ")}</span>
+              </div>
+              <div style={{ marginTop: 2 }}><Meter ratio={peak / 100} tip={groupTip} /></div>
+            </div>
+          )
+        })}
+      </div>
+    )
+  }
+  return (
+    <div title={tip}>
+      <div {...cn(st.status(), ui.num())}>
+        <span style={{ whiteSpace: "nowrap" }}>{q.engine}{badge}</span>
+        <span style={{ marginLeft: "auto", whiteSpace: "nowrap" }}>{q.windows.map((w) => `${shortWin(w.label)} ${Math.round(w.used_pct)}%`).join(" · ")}</span>
+      </div>
+      {q.windows.slice(0, 2).map((w) => <div key={w.id} style={{ marginTop: 3 }}><Meter ratio={w.used_pct / 100} tip={`${q.engine} ${w.label} · ${Math.round(w.used_pct)}%${w.resets_at ? ` · ↻ ${left(w.resets_at - now)}` : ""}`} /></div>)}
+    </div>
+  )
+}
+
 export const Shell = ({ children }: { children: ReactNode }) => {
   const q = useSnapshot()
   const S = q.data
@@ -98,10 +146,7 @@ export const Shell = ({ children }: { children: ReactNode }) => {
         <Button kbd="c" onClick={() => setChat(!search.chat)} style={{ margin: "6px 10px 0" }}>{t("Ask the company")}</Button>
         <div {...st.foot()}>
           <div {...st.status()}><i {...cx(st.dot(), !alive && st.dotOff(), alive && held && st.dotHold(), alive && !held && st.dotOn())} /><span>{q.isError ? t("unreachable: {m}", { m: q.error.message }) : !S ? t("connecting…") : !S.supervisor.alive ? t("supervisor not running") : halted ? t("halted (L5)") : S.interrupts.length ? t("running · {n} interrupts", { n: S.interrupts.length }) : t("running · {n} sessions", { n: S.running.length })}</span></div>
-          {S?.quotas.map((q) => <div key={q.engine} title={q.verdict.reason ?? t("{e} plan limits · from {s}", { e: q.engine, s: q.source === "endpoint" ? t("the usage endpoint") : t("the last session") })}>
-            <div {...cn(st.status(), ui.num())}><span>{q.engine}{q.verdict.kind !== "ok" ? ` · ${q.verdict.kind === "pause" ? t("paused") : t("pacing")}` : ""}</span><span style={{ marginLeft: "auto" }}>{q.windows.map((w) => `${w.label.replace("-hour", "h").replace("-day", "d")} ${Math.round(w.used_pct)}%`).join(" · ")}</span></div>
-            {q.windows.slice(0, 2).map((w) => <div key={w.id} style={{ marginTop: 3 }}><Meter ratio={w.used_pct / 100} tip={`${q.engine} ${w.label} · ${Math.round(w.used_pct)}%${w.resets_at ? ` · ↻ ${left(w.resets_at - S.now)}` : ""}`} /></div>)}
-          </div>)}
+          {S?.quotas.map((q) => <SidebarQuota key={q.engine} q={q} now={S.now} />)}
           {S?.budget.mode === "advisory"
             ? <div {...cn(st.status(), ui.num())} title={t("metered at API rates for comparison; the plan limits above are the cap")}>{t("{a} this month (API-rate equivalent)", { a: usd(S.budget.spent_month) })}</div>
             : <><div {...cn(st.status(), ui.num())}>{S ? t("{a} of {b} this month", { a: usd(S.budget.spent_month), b: usd(S.budget.monthly) }) : "—"}</div>
